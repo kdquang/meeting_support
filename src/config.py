@@ -29,6 +29,7 @@ class AudioConfig(BaseModel):
     linux_monitor_device: str = "@DEFAULT_MONITOR@"
     linux_mic_device: str = "@DEFAULT_SOURCE@"
     macos_device_keyword: str = "BlackHole 2ch"
+    windows_device_keyword: str = ""
 
     @property
     def chunk_samples(self) -> int:

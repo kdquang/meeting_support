@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.ui.macos_stealth import apply_macos_stealth
+from src.ui.windows_stealth import apply_windows_stealth
 
 OVERLAY_STYLESHEET = """
 QWidget#RootContainer {
@@ -263,7 +264,7 @@ class OverlayWindow(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         if not self._stealth_applied:
-            self._stealth_applied = apply_macos_stealth(self)
+            self._stealth_applied = apply_macos_stealth(self) or apply_windows_stealth(self)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.close_requested.emit()

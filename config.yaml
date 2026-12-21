@@ -14,6 +14,7 @@ audio:
   linux_monitor_device: "@DEFAULT_MONITOR@"
   linux_mic_device: "@DEFAULT_SOURCE@"
   macos_device_keyword: "BlackHole 2ch"
+  windows_device_keyword: ""      # Để trống = tự động thu loa/tai nghe mặc định qua Windows WASAPI Loopback
 
 stt:
   provider: "deepgram"

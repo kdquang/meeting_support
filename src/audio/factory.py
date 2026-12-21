@@ -48,8 +48,27 @@ def create_audio_capturers(config: AudioConfig) -> dict[SpeakerLabel, BaseAudioC
             )
         return capturers
 
+    if system == "Windows":
+        from src.audio.windows_wasapi import WindowsWASAPICapturer
+
+        capturers = {
+            "THEM": WindowsWASAPICapturer(
+                config=config,
+                device_keyword=config.windows_device_keyword,
+                speaker="THEM",
+            )
+        }
+        if config.capture_mic:
+            capturers["ME"] = WindowsWASAPICapturer(
+                config=config,
+                device_keyword="",  # Default Windows microphone
+                speaker="ME",
+            )
+        return capturers
+
     raise RuntimeError(
-        f"Hệ điều hành '{system}' chưa được hỗ trợ. Teams Copilot hỗ trợ Linux (Ubuntu) và macOS."
+        f"Hệ điều hành '{system}' chưa được hỗ trợ. "
+        "Teams Copilot hỗ trợ Linux (Ubuntu), macOS và Windows 10/11."
     )
 
 

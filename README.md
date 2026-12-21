@@ -1,10 +1,10 @@
 # Teams Copilot
 
-Trợ lý họp kỹ thuật thời gian thực siêu nhẹ cho **Microsoft Teams (Web & Desktop), Google Meet, Zoom, Slack Huddle...** — chạy mượt trên **Ubuntu & macOS không cần GPU**.
+Trợ lý họp kỹ thuật thời gian thực siêu nhẹ cho **Microsoft Teams (Web & Desktop), Google Meet, Zoom, Slack Huddle...** — chạy mượt trên **Ubuntu, macOS và Windows 10/11 không cần GPU**.
 
 - **STT:** Deepgram Nova-3 Streaming (WebSocket, tận dụng $200 free credit cho tài khoản mới)
 - **Dịch phụ đề & Gợi ý trả lời từ tài liệu dự án:** `gemini-3.5-flash-lite` (Hybrid Mode: ưu tiên `today_update.md`, chống bịa số liệu nội bộ, hỗ trợ kiến thức kỹ thuật chung)
-- **Overlay UI:** PySide6 + `qasync` (Always-on-top, 2 khung kéo giãn, nút **Save** snapshot hội thoại tiếng Anh + tự động lưu khi thoát, tự ẩn khi share màn hình trên macOS)
+- **Overlay UI:** PySide6 + `qasync` (Always-on-top, 2 khung kéo giãn, nút **Save** snapshot hội thoại tiếng Anh + tự động lưu khi thoát, tự ẩn khi share màn hình trên macOS & Windows 10/11)
 
 ---
 
@@ -92,7 +92,41 @@ Tạo phím tắt trong **Raycast** hoặc **macOS Shortcuts** (Run Shell Script
 
 ---
 
-## 4. Sử dụng hàng ngày
+## 4. Cài đặt trên Windows 10 / 11
+
+Trên Windows **không cần cài driver âm thanh ảo** (dùng trực tiếp WASAPI Loopback của Windows) và **không cần cài phần mềm phím tắt ngoài** (tích hợp sẵn Win32 global hotkeys & chế độ ẩn khi share màn hình).
+
+Mở **PowerShell** và chạy:
+
+```powershell
+# 1. Clone repo & tạo môi trường ảo (yêu cầu Python 3.11+)
+git clone <YOUR_GITHUB_REPO_URL> teams-copilot
+cd teams-copilot
+python -m venv .venv
+.venv\Scripts\pip install -e .
+
+# 2. Tạo file cấu hình cá nhân
+copy .env.example .env
+copy context\today_update.example.md context\today_update.md
+```
+
+Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`, sau đó chạy app:
+
+```powershell
+.venv\Scripts\python -m src.main
+```
+
+* **Âm thanh:** Tự động thu từ loa/tai nghe mặc định của Windows qua `PyAudioWPatch` (WASAPI Loopback).
+* **Phím tắt toàn cục (hoạt động sẵn ngay khi mở app):**
+  * **`Ctrl + Alt + Space`** → Gợi ý 2 câu trả lời tiếng Anh
+  * **`Ctrl + Alt + H`** → Ẩn / Hiện nhanh Overlay
+  * **`Ctrl + Alt + P`** → Tạm dừng / Tiếp tục nghe
+  * **`Ctrl + Alt + S`** → Lưu snapshot hội thoại tiếng Anh
+* **Ẩn khi share màn hình:** Tự động bật `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` — vô hình hoàn toàn khi share toàn màn hình trên Teams, Meet, Zoom (Windows 10 bản 2004+ / Windows 11).
+
+---
+
+## 5. Sử dụng hàng ngày
 
 1. **Trước buổi họp:**
    - Bỏ tài liệu nền dự án (`.md`, `.txt`, `.pdf`) vào `context/docs/`.

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import signal
 import sys
+import time
 
 from PySide6.QtWidgets import QApplication
 import qasync
@@ -19,6 +20,7 @@ from src.core.transcript_buffer import TranscriptBuffer
 from src.core.transcript_recorder import TranscriptRecorder
 from src.core.trigger_server import TriggerServer
 from src.ui.overlay import OverlayWindow
+from src.ui.windows_hotkeys import WindowsHotkeyManager
 
 logger = logging.getLogger("teams_copilot")
 
@@ -40,8 +42,10 @@ class TeamsCopilotApp:
             for speaker in self._capturers
         }
         self._paused = False
+        self._last_suggest_ts = 0.0
         self._stt_clients: list[DeepgramSTTClient] = []
         self._trigger_server: TriggerServer | None = None
+        self._win_hotkeys: WindowsHotkeyManager | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self._shutdown_done = False
 
@@ -62,6 +66,15 @@ class TeamsCopilotApp:
         self._overlay.pause_toggled.connect(self.toggle_pause)
         self._overlay.reload_requested.connect(lambda: self._spawn(self.reload_context()))
         self._overlay.save_requested.connect(self.save_transcript)
+
+        # Register native Windows global hotkeys (automatic no-op on Linux/macOS)
+        self._win_hotkeys = WindowsHotkeyManager(
+            on_suggest=lambda: self._spawn(self.trigger_suggestion()),
+            on_toggle_hide=self._overlay.toggle_visibility,
+            on_toggle_pause=self.toggle_pause,
+            on_save=self.save_transcript,
+        )
+        self._win_hotkeys.register()
 
         # Start Local HTTP Trigger Server
         self._trigger_server = TriggerServer(
@@ -110,6 +123,14 @@ class TeamsCopilotApp:
             logger.warning("Translation failed: %s", exc)
 
     async def trigger_suggestion(self) -> None:
+        now = time.monotonic()
+        if (
+            self._last_suggest_ts > 0.0
+            and (now - self._last_suggest_ts) < self._settings.app.suggest_debounce_sec
+        ):
+            return
+        self._last_suggest_ts = now
+
         self._overlay.begin_suggestion()
         try:
             await self._llm.generate_suggestions(
@@ -156,6 +177,10 @@ class TeamsCopilotApp:
             return
         self._shutdown_done = True
         logger.info("Shutting down Teams Copilot gracefully...")
+
+        if self._win_hotkeys is not None:
+            self._win_hotkeys.unregister()
+            self._win_hotkeys = None
 
         if self._trigger_server is not None:
             await self._trigger_server.stop()
