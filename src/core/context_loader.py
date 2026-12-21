@@ -1,10 +1,12 @@
-"""Pre-meeting project document loader and Gemini Context Cache manager."""
+"""Pre-meeting project document loader and lazy Gemini Context Cache manager (A1)."""
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
+import time
 
 from google import genai
 from google.genai import types
@@ -12,10 +14,13 @@ from pypdf import PdfReader
 
 from src.config import Settings
 from src.core.prompts import build_advisor_system_prompt
+from src.core.usage_tracker import UsageTracker
 
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = {".md", ".txt", ".pdf"}
+CACHE_DISPLAY_NAME = "teams-copilot-meeting-context"
+CACHE_RENEW_THRESHOLD_SEC = 300.0  # Renew if < 5 minutes left
 
 
 @dataclass
@@ -25,6 +30,9 @@ class LoadedContext:
     glossary_terms: list[str] = field(default_factory=list)
     cache_name: str | None = None
     explicit_cache_used: bool = False
+    cached_tokens: int = 0
+    cache_created_mono: float = 0.0
+    cache_expires_mono: float = 0.0
 
     @property
     def char_count(self) -> int:
@@ -106,79 +114,191 @@ def load_context_documents(context_dir: Path) -> tuple[str, list[str]]:
 
 
 class ContextLoader:
-    """Loads local meeting documents and optionally creates a Gemini Explicit Context Cache."""
+    """Loads local meeting docs and lazily manages Gemini Explicit Context Cache (A1)."""
 
-    def __init__(self, settings: Settings, client: genai.Client) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        client: genai.Client,
+        usage_tracker: UsageTracker | None = None,
+    ) -> None:
         self._settings = settings
         self._client = client
+        self._usage_tracker = usage_tracker
         self._context = LoadedContext()
+        self._cache_attempted = False
+        self._cache_unavailable = False
+        self._bg_cache_task: asyncio.Task[None] | None = None
 
     @property
     def context(self) -> LoadedContext:
         return self._context
 
-    async def load(self) -> LoadedContext:
-        """Load context files from disk and attempt Explicit Context Cache creation."""
+    async def cleanup_orphan_caches(self) -> int:
+        """Delete leftover caches with our display_name from crashed/killed previous runs (A1)."""
+        deleted = 0
+        try:
+            pager = await self._client.aio.caches.list()
+            async for cache in pager:
+                if getattr(cache, "display_name", None) == CACHE_DISPLAY_NAME and cache.name:
+                    try:
+                        await self._client.aio.caches.delete(name=cache.name)
+                        deleted += 1
+                        logger.info("Deleted orphan Gemini Context Cache: %s", cache.name)
+                    except Exception as exc:
+                        logger.debug("Could not delete orphan cache %s: %s", cache.name, exc)
+        except Exception as exc:
+            # Free Tier / unsupported endpoints may return 403/404 on caches.list — ignore cleanly
+            logger.debug("Orphan cache scan skipped: %s", exc)
+        return deleted
+
+    async def load(self, cleanup_orphans: bool = True) -> LoadedContext:
+        """Load context files from disk into RAM ONLY (A1: do NOT create remote cache at startup)."""
         await self.cleanup()
+        if cleanup_orphans:
+            await self.cleanup_orphan_caches()
 
         context_dir = self._settings.context_path
         glossary_terms = load_glossary(context_dir)
         combined_text, file_names = load_context_documents(context_dir)
 
-        loaded = LoadedContext(
+        self._context = LoadedContext(
             combined_text=combined_text,
             file_names=file_names,
             glossary_terms=glossary_terms,
         )
+        self._cache_attempted = False
+        self._cache_unavailable = False
+        logger.info(
+            "Loaded %d doc(s) (%d chars, %d glossary terms). Context Cache will be created lazily on first Suggest.",
+            self._context.doc_count,
+            self._context.char_count,
+            len(glossary_terms),
+        )
+        return self._context
 
-        if combined_text and len(combined_text) >= self._settings.llm.cache_min_chars:
-            try:
-                cache = await self._client.aio.caches.create(
-                    model=self._settings.llm.advisor_model,
-                    config=types.CreateCachedContentConfig(
-                        display_name="teams-copilot-meeting-context",
-                        system_instruction=build_advisor_system_prompt(),
-                        contents=[
-                            types.Content(
-                                role="user",
-                                parts=[types.Part.from_text(text=combined_text)],
-                            )
-                        ],
-                        ttl=f"{self._settings.llm.cache_ttl_sec}s",
-                    ),
-                )
-                loaded.cache_name = cache.name
-                loaded.explicit_cache_used = True
-                logger.info(
-                    "Created Gemini Explicit Context Cache: %s (%d files, %d chars)",
-                    cache.name,
-                    loaded.doc_count,
-                    loaded.char_count,
-                )
-            except Exception as exc:
-                logger.info(
-                    "Explicit Context Cache unavailable (%s); using stable inline prefix mode.",
-                    exc,
-                )
-        else:
+    def should_use_lazy_cache(self) -> bool:
+        return (
+            bool(self._context.combined_text)
+            and self._context.char_count >= self._settings.llm.cache_min_chars
+            and not self._cache_unavailable
+        )
+
+    def schedule_lazy_cache_creation(self) -> None:
+        """Kick off background cache creation on first Advisor call so it doesn't delay first reply."""
+        if not self.should_use_lazy_cache() or self._cache_attempted or self._context.cache_name:
+            return
+        self._cache_attempted = True
+        self._bg_cache_task = asyncio.create_task(
+            self._create_cache_now(), name="lazy-context-cache-create"
+        )
+
+    async def _create_cache_now(self) -> None:
+        ctx = self._context
+        if not ctx.combined_text:
+            return
+        ttl_sec = self._settings.llm.cache_ttl_sec
+        try:
+            cache = await self._client.aio.caches.create(
+                model=self._settings.llm.advisor_model,
+                config=types.CreateCachedContentConfig(
+                    display_name=CACHE_DISPLAY_NAME,
+                    system_instruction=build_advisor_system_prompt(),
+                    contents=[
+                        types.Content(
+                            role="user",
+                            parts=[types.Part.from_text(text=ctx.combined_text)],
+                        )
+                    ],
+                    ttl=f"{ttl_sec}s",
+                ),
+            )
+            now = time.monotonic()
+            # Ensure context wasn't reloaded while we were creating cache
+            if self._context is not ctx:
+                if cache.name:
+                    await self._client.aio.caches.delete(name=cache.name)
+                return
+
+            ctx.cache_name = cache.name
+            ctx.explicit_cache_used = True
+            ctx.cached_tokens = int(
+                getattr(getattr(cache, "usage_metadata", None), "total_token_count", 0)
+                or (ctx.char_count // 4)
+            )
+            ctx.cache_created_mono = now
+            ctx.cache_expires_mono = now + ttl_sec
             logger.info(
-                "Loaded %d doc(s) (%d chars, below explicit cache threshold %d) — using inline prefix mode.",
-                loaded.doc_count,
-                loaded.char_count,
-                self._settings.llm.cache_min_chars,
+                "Lazily created Gemini Context Cache: %s (%d tokens, ttl=%ds)",
+                cache.name,
+                ctx.cached_tokens,
+                ttl_sec,
+            )
+        except Exception as exc:
+            self._cache_unavailable = True
+            logger.info(
+                "Explicit Context Cache unavailable (%s); continuing with stable inline prefix.",
+                exc,
             )
 
-        self._context = loaded
-        return loaded
+    async def ensure_cache_fresh(self) -> str | None:
+        """Return active cache name if ready (extending TTL if < 5 min left); else trigger lazy create."""
+        ctx = self._context
+        if not ctx.cache_name:
+            self.schedule_lazy_cache_creation()
+            return None
+
+        now = time.monotonic()
+        remaining = ctx.cache_expires_mono - now
+        if remaining <= 0:
+            # Expired — clear and trigger fresh lazy creation
+            self._record_storage_and_clear_local(ctx)
+            self._cache_attempted = False
+            self.schedule_lazy_cache_creation()
+            return None
+
+        if remaining < CACHE_RENEW_THRESHOLD_SEC:
+            ttl_sec = self._settings.llm.cache_ttl_sec
+            try:
+                await self._client.aio.caches.update(
+                    name=ctx.cache_name,
+                    config=types.UpdateCachedContentConfig(ttl=f"{ttl_sec}s"),
+                )
+                ctx.cache_expires_mono = now + ttl_sec
+                logger.info("Extended Gemini Context Cache TTL by %ds: %s", ttl_sec, ctx.cache_name)
+            except Exception as exc:
+                logger.warning("Failed extending cache TTL (%s); falling back to inline.", exc)
+                self._record_storage_and_clear_local(ctx)
+                return None
+
+        return ctx.cache_name
+
+    def _record_storage_and_clear_local(self, ctx: LoadedContext) -> None:
+        if ctx.cache_name and ctx.cache_created_mono > 0 and self._usage_tracker is not None:
+            lived_sec = max(0.0, time.monotonic() - ctx.cache_created_mono)
+            self._usage_tracker.add_cache_storage(ctx.cached_tokens, lived_sec)
+        ctx.cache_name = None
+        ctx.explicit_cache_used = False
+        ctx.cache_created_mono = 0.0
+        ctx.cache_expires_mono = 0.0
 
     async def reload(self) -> LoadedContext:
         logger.info("Reloading meeting context from %s...", self._settings.context_path)
-        return await self.load()
+        return await self.load(cleanup_orphans=False)
 
     async def cleanup(self) -> None:
-        cache_name = self._context.cache_name
-        self._context.cache_name = None
-        self._context.explicit_cache_used = False
+        if self._bg_cache_task and not self._bg_cache_task.done():
+            self._bg_cache_task.cancel()
+            try:
+                await self._bg_cache_task
+            except asyncio.CancelledError:
+                pass
+        self._bg_cache_task = None
+
+        ctx = self._context
+        cache_name = ctx.cache_name
+        self._record_storage_and_clear_local(ctx)
+        self._cache_attempted = False
         if cache_name:
             try:
                 await self._client.aio.caches.delete(name=cache_name)

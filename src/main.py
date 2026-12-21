@@ -1,4 +1,4 @@
-"""Teams Copilot main entry point: PySide6 + qasync + Audio + Deepgram STT + Dual LLM + Trigger Server."""
+"""Teams Copilot main entry point: PySide6 + qasync + Audio + Deepgram STT + Dual LLM + Usage Guardrails."""
 
 from __future__ import annotations
 
@@ -12,13 +12,14 @@ from PySide6.QtWidgets import QApplication
 import qasync
 
 from src.audio.base import AudioChunk, BaseAudioCapturer, SpeakerLabel
-from src.audio.factory import create_audio_capturers
+from src.audio.factory import create_speaker_capturer
 from src.config import Settings, load_settings
 from src.core.llm_engine import DualLLMEngine
 from src.core.stt_deepgram import DeepgramSTTClient
 from src.core.transcript_buffer import TranscriptBuffer
 from src.core.transcript_recorder import TranscriptRecorder
 from src.core.trigger_server import TriggerServer
+from src.core.usage_tracker import UsageTracker
 from src.ui.overlay import OverlayWindow
 from src.ui.windows_hotkeys import WindowsHotkeyManager
 
@@ -26,26 +27,34 @@ logger = logging.getLogger("teams_copilot")
 
 
 class TeamsCopilotApp:
-    """Coordinates UI, Audio capture, Deepgram STT, Dual LLM Engine, and Local HTTP Trigger Server."""
+    """Coordinates UI, Audio capture (THEM + live-toggleable ME), STT, Dual LLM, UsageTracker & Triggers."""
 
     def __init__(self, settings: Settings, overlay: OverlayWindow) -> None:
         self._settings = settings
         self._overlay = overlay
         self._transcript_buffer = TranscriptBuffer(window_sec=settings.llm.transcript_window_sec)
         self._recorder = TranscriptRecorder(output_dir=settings.transcript_dir)
-        self._llm = DualLLMEngine(settings, self._transcript_buffer)
-        self._capturers: dict[SpeakerLabel, BaseAudioCapturer] = create_audio_capturers(
-            settings.audio
+        self._usage = UsageTracker(
+            usage_dir=settings.usage_dir,
+            pricing=settings.pricing,
+            budget=settings.budget,
         )
-        self._audio_queues: dict[SpeakerLabel, asyncio.Queue[AudioChunk]] = {
-            speaker: asyncio.Queue(maxsize=settings.audio.queue_maxsize)
-            for speaker in self._capturers
-        }
+        self._llm = DualLLMEngine(settings, self._transcript_buffer, usage_tracker=self._usage)
+
+        self._capturers: dict[SpeakerLabel, BaseAudioCapturer] = {}
+        self._audio_queues: dict[SpeakerLabel, asyncio.Queue[AudioChunk]] = {}
+        self._stt_clients: dict[SpeakerLabel, DeepgramSTTClient] = {}
+
         self._paused = False
+        self._mic_enabled = False
+        self._mic_lock = asyncio.Lock()
+        self._budget_override_active = False
+        self._translation_budget_blocked = False
         self._last_suggest_ts = 0.0
-        self._stt_clients: list[DeepgramSTTClient] = []
+
         self._trigger_server: TriggerServer | None = None
         self._win_hotkeys: WindowsHotkeyManager | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self._shutdown_done = False
 
@@ -55,31 +64,72 @@ class TeamsCopilotApp:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    async def _start_speaker_pipeline(self, speaker: SpeakerLabel) -> None:
+        if speaker in self._capturers:
+            return
+        ctx = self._llm.context_loader.context
+        queue: asyncio.Queue[AudioChunk] = asyncio.Queue(
+            maxsize=self._settings.audio.queue_maxsize
+        )
+        capturer = create_speaker_capturer(self._settings.audio, speaker)
+        if self._paused:
+            capturer.pause()
+        await capturer.start(queue)
+
+        stt_client = DeepgramSTTClient(
+            settings=self._settings,
+            glossary_terms=ctx.glossary_terms,
+            speaker=speaker,
+            on_utterance=lambda text, spk: self._spawn(self._handle_utterance(text, spk)),
+            on_interim=self._handle_interim if speaker == "THEM" else None,
+            on_status=self._handle_stt_status if speaker == "THEM" else None,
+            on_audio_bytes=self._handle_audio_bytes,
+        )
+        await stt_client.start(queue)
+
+        self._audio_queues[speaker] = queue
+        self._capturers[speaker] = capturer
+        self._stt_clients[speaker] = stt_client
+
+    async def _stop_speaker_pipeline(self, speaker: SpeakerLabel) -> None:
+        stt = self._stt_clients.pop(speaker, None)
+        if stt is not None:
+            await stt.stop()
+        cap = self._capturers.pop(speaker, None)
+        if cap is not None:
+            await cap.stop()
+        self._audio_queues.pop(speaker, None)
+
     async def start(self) -> None:
         self._overlay.set_status("Đang nạp tài liệu...", color="#F59E0B")
         await self._llm.initialize()
         ctx = self._llm.context_loader.context
         self._overlay.set_docs_count(ctx.doc_count, explicit_cache=ctx.explicit_cache_used)
+        self._overlay.set_thinking_ui(self._llm.advisor_thinking_level)
+        self._overlay.set_mic_ui(False)
+        self._refresh_budget_ui()
 
         # Wire UI button signals
-        self._overlay.suggest_requested.connect(lambda: self._spawn(self.trigger_suggestion()))
+        self._overlay.suggest_requested.connect(lambda: self._spawn(self.try_trigger_suggestion()))
         self._overlay.pause_toggled.connect(self.toggle_pause)
         self._overlay.reload_requested.connect(lambda: self._spawn(self.reload_context()))
         self._overlay.save_requested.connect(self.save_transcript)
+        self._overlay.mic_toggled.connect(lambda: self._spawn(self.toggle_mic()))
+        self._overlay.thinking_toggled.connect(self.toggle_thinking)
 
         # Register native Windows global hotkeys (automatic no-op on Linux/macOS)
         self._win_hotkeys = WindowsHotkeyManager(
-            on_suggest=lambda: self._spawn(self.trigger_suggestion()),
+            on_suggest=lambda: self._spawn(self.try_trigger_suggestion()),
             on_toggle_hide=self._overlay.toggle_visibility,
             on_toggle_pause=self.toggle_pause,
             on_save=self.save_transcript,
         )
         self._win_hotkeys.register()
 
-        # Start Local HTTP Trigger Server
+        # Start Local HTTP Trigger Server (A4: shares single debounce via try_trigger_suggestion)
         self._trigger_server = TriggerServer(
             config=self._settings.app,
-            on_suggest=self.trigger_suggestion,
+            on_suggest=self.try_trigger_suggestion,
             on_toggle_hide=self._overlay.toggle_visibility,
             on_toggle_pause=self.toggle_pause,
             on_reload_context=self.reload_context,
@@ -87,67 +137,135 @@ class TeamsCopilotApp:
         )
         await self._trigger_server.start()
 
-        # Start OS Audio Capturer(s) and isolated Deepgram Nova-3 STT client(s) per speaker
-        for speaker, capturer in self._capturers.items():
-            queue = self._audio_queues[speaker]
-            await capturer.start(queue)
-            client = DeepgramSTTClient(
-                settings=self._settings,
-                glossary_terms=ctx.glossary_terms,
-                speaker=speaker,
-                on_utterance=lambda text, spk: self._spawn(self._handle_utterance(text, spk)),
-                on_status=self._handle_stt_status if speaker == "THEM" else None,
-            )
-            await client.start(queue)
-            self._stt_clients.append(client)
+        # Always start system loopback (THEM); optionally start mic (ME) if enabled in config.yaml
+        await self._start_speaker_pipeline("THEM")
+        if self._settings.audio.capture_mic:
+            await self.toggle_mic()
 
+        # Warm up Gemini HTTP/2 + TLS in background
+        self._spawn(self._llm.warmup())
+
+        # Start periodic cost persistence & budget guardrails watchdog (B2/B3)
+        self._watchdog_task = asyncio.create_task(
+            self._budget_watchdog_loop(), name="budget-watchdog"
+        )
         logger.info("Teams Copilot started successfully")
+
+    def _handle_audio_bytes(self, num_bytes: int, speaker: SpeakerLabel) -> None:
+        self._usage.add_deepgram_bytes(
+            num_bytes=num_bytes,
+            speaker=speaker,
+            use_keyterms=self._settings.stt.use_keyterms,
+        )
+
+    def _handle_interim(self, text: str, speaker: str) -> None:
+        if self._paused or speaker != "THEM":
+            return
+        self._overlay.set_interim_text(text)
 
     def _handle_stt_status(self, status: str) -> None:
         if self._paused:
             return
-        color = "#10B981" if "Đang nghe" in status else "#F59E0B"
-        self._overlay.set_status(status, color=color)
+        st = self._usage.get_budget_status()
+        if st.deepgram_soft_hit or st.gemini_soft_hit:
+            self._overlay.set_status(status, color="#F59E0B")
+        else:
+            color = "#10B981" if "Đang nghe" in status else "#F59E0B"
+            self._overlay.set_status(status, color=color)
 
     async def _handle_utterance(self, text: str, speaker: str) -> None:
         self._transcript_buffer.add(text, speaker=speaker)  # type: ignore[arg-type]
         self._recorder.record(text, speaker=speaker)  # type: ignore[arg-type]
         if speaker == "ME":
-            # Own speech is recorded for 2-way suggestion context; no need to translate back
+            # Own speech is recorded for 2-way suggestion context & Save; no need to translate
             return
+
+        if self._translation_budget_blocked:
+            self._overlay.set_interim_text(text)
+            return
+
+        self._overlay.set_interim_text(text)
+
+        def _on_vi_start() -> None:
+            self._overlay.clear_interim_text()
+            self._overlay.begin_translation_line(speaker=speaker)
+
         try:
-            vi = await self._llm.translate_utterance(text)
-            if vi:
-                self._overlay.append_translation(vi, speaker=speaker)
+            await self._llm.translate_utterance(
+                text,
+                on_start=_on_vi_start,
+                on_chunk=self._overlay.append_translation_chunk,
+            )
+            self._refresh_budget_ui()
         except Exception as exc:
             logger.warning("Translation failed: %s", exc)
 
-    async def trigger_suggestion(self) -> None:
+    def try_trigger_suggestion(self) -> bool:
+        """Single-source-of-truth debounce for UI button, hotkey, and HTTP POST /suggest (A4)."""
         now = time.monotonic()
         if (
             self._last_suggest_ts > 0.0
             and (now - self._last_suggest_ts) < self._settings.app.suggest_debounce_sec
         ):
-            return
+            return False
         self._last_suggest_ts = now
+        self._spawn(self._run_suggestion())
+        return True
 
+    async def _run_suggestion(self) -> None:
         self._overlay.begin_suggestion()
         try:
             await self._llm.generate_suggestions(
                 on_chunk=self._overlay.append_suggestion_chunk,
             )
+            ctx = self._llm.context_loader.context
+            self._overlay.set_docs_count(ctx.doc_count, explicit_cache=ctx.explicit_cache_used)
+            self._refresh_budget_ui()
         except Exception as exc:
             logger.error("Suggestion failed: %s", exc)
             self._overlay.set_suggestion_error(str(exc))
 
-    def toggle_pause(self) -> None:
-        self._paused = not self._paused
+    async def toggle_mic(self) -> None:
+        """Dynamically enable/disable local microphone capture (channel ME) from the UI header."""
+        async with self._mic_lock:
+            if self._mic_enabled:
+                await self._stop_speaker_pipeline("ME")
+                self._mic_enabled = False
+                self._overlay.set_mic_ui(False)
+                logger.info("Microphone capture (ME) disabled")
+            else:
+                try:
+                    await self._start_speaker_pipeline("ME")
+                    self._mic_enabled = True
+                    self._overlay.set_mic_ui(True)
+                    logger.info("Microphone capture (ME) enabled")
+                except Exception as exc:
+                    logger.error("Failed enabling microphone capture: %s", exc)
+                    self._overlay.set_status("Lỗi bật Mic", color="#EF4444")
+
+    def toggle_thinking(self) -> None:
+        """Switch Advisor thinking level between 'low' and 'minimal' from the UI header."""
+        new_level = self._llm.toggle_advisor_thinking_level()
+        self._overlay.set_thinking_ui(new_level)
+
+    def toggle_pause(self, auto_reason: str | None = None) -> None:
+        if auto_reason is not None:
+            # Forced auto-pause by budget/session guardrail
+            self._paused = True
+        else:
+            self._paused = not self._paused
+            if not self._paused:
+                # User explicitly clicked Resume -> allow continuing past soft/hard limit
+                self._budget_override_active = True
+
         for capturer in self._capturers.values():
             if self._paused:
                 capturer.pause()
             else:
                 capturer.resume()
-        self._overlay.set_paused_ui(self._paused)
+        if self._paused:
+            self._overlay.clear_interim_text()
+        self._overlay.set_paused_ui(self._paused, reason=auto_reason)
 
     async def reload_context(self) -> None:
         self._overlay.set_status("Đang nạp lại tài liệu...", color="#38BDF8")
@@ -161,7 +279,6 @@ class TeamsCopilotApp:
             self._overlay.set_status("Lỗi nạp tài liệu", color="#EF4444")
 
     def save_transcript(self) -> None:
-        """Save a timestamped snapshot of all English utterances so far without losing any state."""
         try:
             saved_path = self._recorder.save_snapshot()
             self._overlay.show_save_feedback(
@@ -172,11 +289,54 @@ class TeamsCopilotApp:
             logger.error("Failed saving transcript snapshot: %s", exc)
             self._overlay.set_status("Lỗi lưu hội thoại", color="#EF4444")
 
+    def _refresh_budget_ui(self) -> None:
+        st = self._usage.get_budget_status()
+        cost_text = self._usage.format_header_cost()
+
+        if st.gemini_hard_hit:
+            self._translation_budget_blocked = True
+            self._overlay.set_cost_text(f"{cost_text} (Dịch tắt: chạm trần)", warn_level="hard")
+        elif st.deepgram_hard_hit or st.session_limit_hit:
+            self._overlay.set_cost_text(cost_text, warn_level="hard")
+        elif st.deepgram_soft_hit or st.gemini_soft_hit:
+            self._overlay.set_cost_text(cost_text, warn_level="soft")
+            if not self._paused:
+                self._overlay.set_status(f"Cảnh báo ngân sách (${st.today_total_usd:.2f})", color="#F59E0B")
+        else:
+            self._overlay.set_cost_text(cost_text, warn_level="normal")
+
+        # B3: Auto-pause on Deepgram daily hard cap or max_session_minutes unless manually resumed
+        if not self._paused and not self._budget_override_active:
+            if st.deepgram_hard_hit:
+                reason = f"Tạm dừng: chạm trần Deepgram (${st.deepgram_today_usd:.2f})"
+                logger.warning(reason)
+                self.toggle_pause(auto_reason=reason)
+            elif st.session_limit_hit:
+                reason = f"Tạm dừng: quá {int(self._settings.budget.max_session_minutes)}p"
+                logger.warning(reason)
+                self.toggle_pause(auto_reason=reason)
+
+    async def _budget_watchdog_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(5.0)
+                self._refresh_budget_ui()
+                self._usage.flush()
+        except asyncio.CancelledError:
+            raise
+
     async def shutdown(self) -> None:
         if self._shutdown_done:
             return
         self._shutdown_done = True
         logger.info("Shutting down Teams Copilot gracefully...")
+
+        if self._watchdog_task and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
 
         if self._win_hotkeys is not None:
             self._win_hotkeys.unregister()
@@ -185,12 +345,8 @@ class TeamsCopilotApp:
         if self._trigger_server is not None:
             await self._trigger_server.stop()
 
-        for stt in self._stt_clients:
-            await stt.stop()
-        self._stt_clients.clear()
-
-        for capturer in self._capturers.values():
-            await capturer.stop()
+        for speaker in list(self._capturers.keys()):
+            await self._stop_speaker_pipeline(speaker)
 
         for task in list(self._bg_tasks):
             task.cancel()
@@ -198,6 +354,9 @@ class TeamsCopilotApp:
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
 
         await self._llm.close()
+        self._usage.flush()
+        logger.info(self._usage.format_session_summary())
+
         if self._settings.transcript.auto_save_on_exit:
             saved = self._recorder.save_if_unsaved()
             if saved:

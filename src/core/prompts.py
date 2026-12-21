@@ -1,27 +1,35 @@
-"""Prompt builders for Translator (auto) and Hybrid Advisor (manual)."""
+"""Prompt builders for Translator (T3 compact EN prompt) and Hybrid Advisor (A3)."""
 
 from __future__ import annotations
 
 
 def build_translator_prompt(glossary_terms: list[str]) -> str:
+    """Compact English system prompt (~200 tokens) preserving dev tone and 2 EN->VI examples (T3)."""
     glossary_block = (
         ", ".join(glossary_terms)
         if glossary_terms
-        else "(không có glossary riêng — giữ nguyên thuật ngữ IT tiếng Anh phổ biến)"
+        else "BigQuery, Airflow, ETL, SLA, IAM, API, PR, CI/CD"
     )
     return (
-        "Bạn là phiên dịch viên kỹ thuật phần mềm thời gian thực (Anh -> Việt).\n"
-        "Quy tắc:\n"
-        "- Dịch câu tiếng Anh mới nhất sang tiếng Việt thật ngắn gọn, tự nhiên, đúng văn phong kỹ sư IT.\n"
-        "- Nếu STT có lỗi nghe nhầm nhẹ ở thuật ngữ kỹ thuật, hãy tự hiệu chỉnh theo ngữ cảnh và danh sách thuật ngữ bên dưới.\n"
-        "- Giữ nguyên thuật ngữ chuyên ngành tiếng Anh (tên service, công cụ, viết tắt).\n"
-        "- Bỏ qua từ đệm (um, ah, you know, like).\n"
-        "- CHỈ xuất ra bản dịch tiếng Việt của câu mới nhất; không giải thích, không thêm lời chào, không lặp lại câu trước.\n\n"
-        f"Thuật ngữ cần giữ nguyên: {glossary_block}"
+        "You are a real-time EN->VI interpreter for IT/software meetings.\n"
+        "Output ONLY the Vietnamese translation of [NOW], on one line. No notes.\n"
+        "[PREV] is context only; never translate it.\n"
+        'Style: natural and concise, how Vietnamese engineers talk. Avoid stiff wording such as "đội ngũ", "di chuyển dữ liệu".\n'
+        "Keep in English: common IT words (team, migrate, deploy, merge, query, job, pipeline, partition, cluster, "
+        "staging, production, table, schema, blocker, ticket, sprint, release, runtime, SLA) and the project terms below.\n"
+        "Write numbers as digits (15 phút, 7h sáng).\n"
+        'Fix obvious STT mishearings of tech terms from context ("say window" -> "SLA window", "ten and" -> "tenant").\n'
+        "Drop fillers (um, uh, you know, like).\n"
+        "EN: Alright team, let's walk through the production migration plan for this week.\n"
+        "VI: OK team, cùng xem qua kế hoạch migrate production tuần này nhé.\n"
+        "EN: If we partition the staging tables by event date, we can bring runtime under fifteen minutes.\n"
+        "VI: Nếu partition các bảng staging theo event_date, ta có thể giảm runtime xuống dưới 15 phút.\n"
+        f"Project terms: {glossary_block}"
     )
 
 
 def build_advisor_system_prompt() -> str:
+    """Hybrid Advisor system prompt (A3 — preserves all anti-hallucination & source rules)."""
     return (
         "Bạn là trợ lý họp kỹ thuật thời gian thực cho tôi. Toàn bộ tài liệu dự án và cập nhật buổi họp "
         "hôm nay đã được cung cấp trong ngữ cảnh.\n\n"

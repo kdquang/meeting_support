@@ -21,10 +21,10 @@ class AppConfig(BaseModel):
 class AudioConfig(BaseModel):
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
     channels: int = Field(default=1, ge=1, le=2)
-    chunk_ms: int = Field(default=80, ge=20, le=200)
-    queue_maxsize: int = Field(default=50, ge=5, le=500)
+    chunk_ms: int = Field(default=40, ge=20, le=200)
+    queue_maxsize: int = Field(default=100, ge=5, le=500)
     silence_rms_threshold: float = Field(default=120.0, ge=0.0)
-    silence_hangover_sec: float = Field(default=1.5, ge=0.0)
+    silence_hangover_sec: float = Field(default=0.6, ge=0.0)
     capture_mic: bool = False
     linux_monitor_device: str = "@DEFAULT_MONITOR@"
     linux_mic_device: str = "@DEFAULT_SOURCE@"
@@ -45,7 +45,8 @@ class STTConfig(BaseModel):
     provider: Literal["deepgram"] = "deepgram"
     model: str = "nova-3"
     language: str = "en"
-    endpointing_ms: int = Field(default=300, ge=100, le=5000)
+    use_keyterms: bool = True
+    endpointing_ms: int = Field(default=200, ge=100, le=5000)
     utterance_end_ms: int = Field(default=1000, ge=500, le=5000)
     keepalive_sec: float = Field(default=5.0, ge=1.0, le=15.0)
 
@@ -53,8 +54,9 @@ class STTConfig(BaseModel):
 class LLMConfig(BaseModel):
     translator_model: str = "gemini-3.5-flash-lite"
     advisor_model: str = "gemini-3.5-flash-lite"
+    advisor_thinking_level: Literal["minimal", "low"] = "low"
     transcript_window_sec: int = Field(default=90, ge=15, le=600)
-    cache_ttl_sec: int = Field(default=7200, ge=300, le=86400)
+    cache_ttl_sec: int = Field(default=2700, ge=300, le=86400)
     cache_min_chars: int = Field(default=8500, ge=1000)
     context_dir: str = "context"
 
@@ -62,6 +64,23 @@ class LLMConfig(BaseModel):
 class TranscriptConfig(BaseModel):
     output_dir: str = "transcripts"
     auto_save_on_exit: bool = True
+
+
+class BudgetConfig(BaseModel):
+    deepgram_daily_soft_usd: float = Field(default=1.50, ge=0.0)
+    deepgram_daily_hard_usd: float = Field(default=2.00, ge=0.0)
+    gemini_monthly_soft_usd: float = Field(default=2.50, ge=0.0)
+    gemini_monthly_hard_usd: float = Field(default=3.00, ge=0.0)
+    max_session_minutes: float = Field(default=120.0, ge=1.0)
+
+
+class PricingConfig(BaseModel):
+    deepgram_per_min: float = Field(default=0.0077, ge=0.0)
+    deepgram_keyterm_per_min: float = Field(default=0.0013, ge=0.0)
+    gemini_input_per_m: float = Field(default=0.30, ge=0.0)
+    gemini_output_per_m: float = Field(default=2.50, ge=0.0)
+    gemini_cache_read_per_m: float = Field(default=0.03, ge=0.0)
+    gemini_cache_storage_per_m_hour: float = Field(default=1.00, ge=0.0)
 
 
 class EnvSecrets(BaseSettings):
@@ -81,6 +100,8 @@ class Settings(BaseModel):
     stt: STTConfig = Field(default_factory=STTConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     transcript: TranscriptConfig = Field(default_factory=TranscriptConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    pricing: PricingConfig = Field(default_factory=PricingConfig)
     deepgram_api_key: str = ""
     gemini_api_key: str = ""
     project_root: Path = PROJECT_ROOT
@@ -94,6 +115,10 @@ class Settings(BaseModel):
     def transcript_dir(self) -> Path:
         path = Path(self.transcript.output_dir)
         return path if path.is_absolute() else (self.project_root / path)
+
+    @property
+    def usage_dir(self) -> Path:
+        return self.project_root / "usage"
 
 
 def load_settings(config_path: Path | str | None = None) -> Settings:

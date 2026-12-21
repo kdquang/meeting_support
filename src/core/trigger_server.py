@@ -1,15 +1,11 @@
-"""Local HTTP Trigger Server (127.0.0.1:8765) for OS global shortcuts.
-
-Uses POST-only endpoints to avoid local CSRF via browser GET requests,
-and enforces a debounce window on /suggest to prevent accidental double triggers.
-"""
+"""Local HTTP Trigger Server (127.0.0.1:8765) for OS global shortcuts (A4: single debounce in app)."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
-import time
+from typing import Any
 
 from aiohttp import web
 
@@ -17,15 +13,16 @@ from src.config import AppConfig
 
 logger = logging.getLogger(__name__)
 
-AsyncHandler = Callable[[], Awaitable[None] | None]
+AsyncHandler = Callable[[], Awaitable[Any] | Any]
 
 
-async def _run_handler(handler: AsyncHandler | None) -> None:
+async def _run_handler(handler: AsyncHandler | None) -> Any:
     if handler is None:
-        return
+        return True
     res = handler()
     if asyncio.iscoroutine(res):
-        await res
+        return await res
+    return res
 
 
 class TriggerServer:
@@ -47,7 +44,6 @@ class TriggerServer:
         self._on_reload_context = on_reload_context
         self._on_save_transcript = on_save_transcript
 
-        self._last_suggest_ts: float = 0.0
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
 
@@ -65,18 +61,10 @@ class TriggerServer:
         return web.json_response({"status": "ok"})
 
     async def _handle_suggest(self, request: web.Request) -> web.Response:
-        now = time.monotonic()
-        elapsed = now - self._last_suggest_ts
-        if self._last_suggest_ts > 0.0 and elapsed < self._config.suggest_debounce_sec:
-            remaining = round(self._config.suggest_debounce_sec - elapsed, 2)
-            logger.debug("Debounced /suggest (%.2fs remaining)", remaining)
-            return web.json_response(
-                {"status": "debounced", "retry_after_sec": remaining},
-                status=429,
-            )
-
-        self._last_suggest_ts = now
-        asyncio.create_task(_run_handler(self._on_suggest), name="trigger-suggest")
+        # A4: Debounce is owned exclusively by TeamsCopilotApp so UI, hotkey, and HTTP share one clock.
+        accepted = await _run_handler(self._on_suggest)
+        if accepted is False:
+            return web.json_response({"status": "debounced"}, status=429)
         return web.json_response({"status": "triggered"})
 
     async def _handle_toggle_hide(self, request: web.Request) -> web.Response:
@@ -108,7 +96,7 @@ class TriggerServer:
         )
         await self._site.start()
         logger.info(
-            "Trigger HTTP server listening at http://%s:%d (POST /suggest, /toggle-hide, /toggle-pause)",
+            "Trigger HTTP server listening at http://%s:%d (POST /suggest, /toggle-hide, /toggle-pause, /save-transcript)",
             self._config.http_host,
             self._config.http_port,
         )

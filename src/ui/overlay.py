@@ -1,9 +1,9 @@
-"""PySide6 Always-on-Top Translucent Overlay Window for Teams Copilot."""
+"""PySide6 Always-on-Top Translucent Overlay Window for Teams Copilot (with Mic, Think & Cost UI)."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QTextCursor
+from PySide6.QtGui import QFont, QMouseEvent, QTextCursor
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -40,6 +40,13 @@ QLabel#DocsBadge {
     color: #94A3B8;
     background-color: rgba(255, 255, 255, 14);
     border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 11px;
+}
+QLabel#CostBadge {
+    color: #CBD5E1;
+    background-color: rgba(255, 255, 255, 10);
+    border-radius: 6px;
     padding: 2px 7px;
     font-size: 11px;
 }
@@ -55,12 +62,22 @@ QPushButton {
     color: #E2E8F0;
     border: 1px solid rgba(255, 255, 255, 22);
     border-radius: 6px;
-    padding: 3px 9px;
+    padding: 3px 8px;
     font-size: 11px;
     font-weight: 600;
 }
 QPushButton:hover {
     background-color: rgba(255, 255, 255, 34);
+}
+QPushButton#MicBtnOn {
+    background-color: rgba(59, 130, 246, 185);
+    color: #FFFFFF;
+    border: 1px solid rgba(147, 197, 253, 180);
+}
+QPushButton#ThinkBtnLow {
+    background-color: rgba(139, 92, 246, 165);
+    color: #FFFFFF;
+    border: 1px solid rgba(196, 181, 253, 165);
 }
 QPushButton#SuggestBtn {
     background-color: rgba(16, 185, 129, 190);
@@ -94,6 +111,12 @@ QTextEdit#TranslationView {
     padding: 6px 8px;
     selection-background-color: #38BDF8;
 }
+QLabel#InterimLabel {
+    color: #94A3B8;
+    font-size: 11px;
+    font-style: italic;
+    padding: 1px 4px;
+}
 QTextEdit#SuggestionView {
     background-color: rgba(12, 28, 24, 195);
     color: #A7F3D0;
@@ -118,9 +141,11 @@ class OverlayWindow(QWidget):
     pause_toggled = Signal()
     reload_requested = Signal()
     save_requested = Signal()
+    mic_toggled = Signal()
+    thinking_toggled = Signal()
     close_requested = Signal()
 
-    def __init__(self, width: int = 640, height: int = 340) -> None:
+    def __init__(self, width: int = 760, height: int = 360) -> None:
         super().__init__()
         self._drag_offset: QPoint | None = None
         self._stealth_applied = False
@@ -136,7 +161,7 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.resize(width, height)
-        self.setMinimumSize(420, 220)
+        self.setMinimumSize(520, 240)
 
         self._build_ui()
         self.setStyleSheet(OVERLAY_STYLESHEET)
@@ -156,56 +181,86 @@ class OverlayWindow(QWidget):
         # --- Compact draggable header ---
         self._header = QFrame(root)
         self._header.setObjectName("HeaderBar")
-        header_layout = QHBoxLayout(self._header)
-        header_layout.setContentsMargins(10, 6, 10, 6)
-        header_layout.setSpacing(6)
+        header_vbox = QVBoxLayout(self._header)
+        header_vbox.setContentsMargins(10, 6, 10, 5)
+        header_vbox.setSpacing(4)
+
+        # Row 1: Status + Controls
+        row1 = QHBoxLayout()
+        row1.setSpacing(5)
 
         self._status_dot = QLabel("●", self._header)
         self._status_dot.setStyleSheet("color: #F59E0B; font-size: 12px;")
-        header_layout.addWidget(self._status_dot)
+        row1.addWidget(self._status_dot)
 
         self._status_label = QLabel("Đang khởi động...", self._header)
         self._status_label.setObjectName("StatusLabel")
-        header_layout.addWidget(self._status_label)
+        row1.addWidget(self._status_label)
 
         self._docs_badge = QLabel("Docs: 0", self._header)
         self._docs_badge.setObjectName("DocsBadge")
-        header_layout.addWidget(self._docs_badge)
+        row1.addWidget(self._docs_badge)
 
-        header_layout.addStretch(1)
+        row1.addStretch(1)
+
+        self._mic_btn = QPushButton("Mic: OFF", self._header)
+        self._mic_btn.setToolTip(
+            "Bật/tắt thu micro của bạn (kênh [ME]) để AI hiểu hội thoại 2 chiều (nên đeo tai nghe)"
+        )
+        self._mic_btn.clicked.connect(self.mic_toggled.emit)
+        row1.addWidget(self._mic_btn)
+
+        self._think_btn = QPushButton("Think: Low", self._header)
+        self._think_btn.setObjectName("ThinkBtnLow")
+        self._think_btn.setToolTip(
+            "Chuyển mức suy luận của Gợi ý: Low (bám tài liệu kỹ hơn) ↔ Fast (minimal, siêu nhanh)"
+        )
+        self._think_btn.clicked.connect(self.thinking_toggled.emit)
+        row1.addWidget(self._think_btn)
 
         self._pause_btn = QPushButton("Pause", self._header)
         self._pause_btn.setToolTip("Tạm dừng / Tiếp tục gửi âm thanh (bảo mật nội dung mật)")
         self._pause_btn.clicked.connect(self.pause_toggled.emit)
-        header_layout.addWidget(self._pause_btn)
+        row1.addWidget(self._pause_btn)
 
-        self._reload_btn = QPushButton("Reload Docs", self._header)
+        self._reload_btn = QPushButton("Reload", self._header)
         self._reload_btn.setToolTip("Nạp lại tài liệu trong thư mục context/")
         self._reload_btn.clicked.connect(self.reload_requested.emit)
-        header_layout.addWidget(self._reload_btn)
+        row1.addWidget(self._reload_btn)
 
         self._save_btn = QPushButton("Save", self._header)
         self._save_btn.setObjectName("SaveBtn")
         self._save_btn.setToolTip("Lưu toàn bộ hội thoại tiếng Anh tính đến hiện tại (không mất state)")
         self._save_btn.clicked.connect(self.save_requested.emit)
-        header_layout.addWidget(self._save_btn)
+        row1.addWidget(self._save_btn)
 
         self._suggest_btn = QPushButton("Gợi ý", self._header)
         self._suggest_btn.setObjectName("SuggestBtn")
-        self._suggest_btn.setToolTip("Đề xuất 2 câu trả lời tiếng Anh từ tài liệu")
+        self._suggest_btn.setToolTip("Đề xuất 2 câu trả lời tiếng Anh từ tài liệu (Ctrl+Alt+Space)")
         self._suggest_btn.clicked.connect(self.suggest_requested.emit)
-        header_layout.addWidget(self._suggest_btn)
+        row1.addWidget(self._suggest_btn)
 
         self._hide_btn = QPushButton("Ẩn", self._header)
-        self._hide_btn.setToolTip("Ẩn nhanh cửa sổ (dùng phím tắt toggle-hide để hiện lại)")
+        self._hide_btn.setToolTip("Ẩn nhanh cửa sổ (Ctrl+Alt+H để hiện lại)")
         self._hide_btn.clicked.connect(self.hide)
-        header_layout.addWidget(self._hide_btn)
+        row1.addWidget(self._hide_btn)
 
         self._close_btn = QPushButton("✕", self._header)
         self._close_btn.setObjectName("CloseBtn")
-        self._close_btn.setToolTip("Tắt Teams Copilot")
+        self._close_btn.setToolTip("Tắt Teams Copilot (tự lưu nếu có câu chưa Save)")
         self._close_btn.clicked.connect(self.close_requested.emit)
-        header_layout.addWidget(self._close_btn)
+        row1.addWidget(self._close_btn)
+
+        header_vbox.addLayout(row1)
+
+        # Row 2: Slim cost & budget indicator (B2)
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        self._cost_badge = QLabel("Today $0.000 | Gem $0.00/$3.00", self._header)
+        self._cost_badge.setObjectName("CostBadge")
+        row2.addWidget(self._cost_badge)
+        row2.addStretch(1)
+        header_vbox.addLayout(row2)
 
         root_layout.addWidget(self._header)
 
@@ -230,6 +285,12 @@ class OverlayWindow(QWidget):
         self._translation_view.setPlaceholderText("Đang lắng nghe âm thanh cuộc họp...")
         top_layout.addWidget(self._translation_view)
 
+        self._interim_label = QLabel("", top_box)
+        self._interim_label.setObjectName("InterimLabel")
+        self._interim_label.setWordWrap(False)
+        self._interim_label.setFixedHeight(18)
+        top_layout.addWidget(self._interim_label)
+
         # Bottom panel: English reply suggestions
         bottom_box = QWidget(splitter)
         bottom_layout = QVBoxLayout(bottom_box)
@@ -245,11 +306,11 @@ class OverlayWindow(QWidget):
         self._suggestion_view.setReadOnly(True)
         self._suggestion_view.setFont(QFont("Sans Serif", 11))
         self._suggestion_view.setPlaceholderText(
-            "Bấm phím tắt toàn cục (POST /suggest) hoặc nút 'Gợi ý' để nhận 2 câu trả lời tiếng Anh..."
+            "Bấm phím tắt toàn cục (Ctrl+Alt+Space) hoặc nút 'Gợi ý' để nhận 2 câu trả lời tiếng Anh..."
         )
         bottom_layout.addWidget(self._suggestion_view)
 
-        splitter.setSizes([155, 135])
+        splitter.setSizes([160, 140])
         root_layout.addWidget(splitter, stretch=1)
 
         # Bottom-right resize grip
@@ -286,20 +347,48 @@ class OverlayWindow(QWidget):
         self._status_label.setText(text)
         self._status_dot.setStyleSheet(f"color: {color}; font-size: 12px;")
 
-    def set_paused_ui(self, paused: bool) -> None:
+    def set_paused_ui(self, paused: bool, reason: str | None = None) -> None:
         if paused:
             self._pause_btn.setText("Resume")
-            self.set_status("Tạm dừng (Muted)", color="#F59E0B")
+            label = reason or "Tạm dừng (Muted)"
+            self.set_status(label, color="#F59E0B")
         else:
             self._pause_btn.setText("Pause")
             self.set_status("Đang nghe", color="#10B981")
+
+    def set_mic_ui(self, enabled: bool) -> None:
+        self._mic_btn.setText("Mic: ON" if enabled else "Mic: OFF")
+        self._mic_btn.setObjectName("MicBtnOn" if enabled else "")
+        self._mic_btn.style().unpolish(self._mic_btn)
+        self._mic_btn.style().polish(self._mic_btn)
+
+    def set_thinking_ui(self, level: str) -> None:
+        is_low = level == "low"
+        self._think_btn.setText("Think: Low" if is_low else "Think: Fast")
+        self._think_btn.setObjectName("ThinkBtnLow" if is_low else "")
+        self._think_btn.style().unpolish(self._think_btn)
+        self._think_btn.style().polish(self._think_btn)
+
+    def set_cost_text(self, text: str, warn_level: str = "normal") -> None:
+        self._cost_badge.setText(text)
+        if warn_level == "hard":
+            self._cost_badge.setStyleSheet(
+                "color: #FCA5A5; background-color: rgba(239, 68, 68, 60); "
+                "border-radius: 6px; padding: 2px 7px; font-size: 11px;"
+            )
+        elif warn_level == "soft":
+            self._cost_badge.setStyleSheet(
+                "color: #FDE68A; background-color: rgba(245, 158, 11, 55); "
+                "border-radius: 6px; padding: 2px 7px; font-size: 11px;"
+            )
+        else:
+            self._cost_badge.setStyleSheet("")
 
     def set_docs_count(self, count: int, explicit_cache: bool = False) -> None:
         suffix = " (Cached)" if explicit_cache else ""
         self._docs_badge.setText(f"Docs: {count}{suffix}")
 
     def show_save_feedback(self, filename: str | None, line_count: int) -> None:
-        """Briefly flash save feedback on the Save button without touching panels/state."""
         if filename:
             self._save_btn.setText(f"Saved ({line_count}) ✓")
             self._save_btn.setToolTip(f"Đã lưu {line_count} câu vào transcripts/{filename}")
@@ -311,20 +400,45 @@ class OverlayWindow(QWidget):
     def _reset_save_button_label(self) -> None:
         self._save_btn.setText("Save")
 
-    def append_translation(self, vi_text: str, speaker: str = "THEM") -> None:
-        cleaned = vi_text.strip()
+    def set_interim_text(self, text: str) -> None:
+        cleaned = " ".join(text.split()).strip()
         if not cleaned:
+            self._interim_label.setText("")
             return
+        display = cleaned if len(cleaned) <= 105 else f"…{cleaned[-104:]}"
+        self._interim_label.setText(f"🎙 {display}")
+
+    def clear_interim_text(self) -> None:
+        self._interim_label.setText("")
+
+    def begin_translation_line(self, speaker: str = "THEM") -> None:
         prefix = "[ME] " if speaker == "ME" else ""
         cursor = self._translation_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         if not self._translation_view.toPlainText():
-            cursor.insertText(f"{prefix}{cleaned}")
+            cursor.insertText(f"• {prefix}")
         else:
-            cursor.insertText(f"\n• {prefix}{cleaned}")
+            cursor.insertText(f"\n• {prefix}")
         self._trim_translation_history()
         self._translation_view.setTextCursor(cursor)
         self._translation_view.ensureCursorVisible()
+
+    def append_translation_chunk(self, chunk: str) -> None:
+        cleaned = chunk.replace("\r", "").replace("\n", " ")
+        if not cleaned:
+            return
+        cursor = self._translation_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(cleaned)
+        self._translation_view.setTextCursor(cursor)
+        self._translation_view.ensureCursorVisible()
+
+    def append_translation(self, vi_text: str, speaker: str = "THEM") -> None:
+        cleaned = vi_text.strip()
+        if not cleaned:
+            return
+        self.begin_translation_line(speaker=speaker)
+        self.append_translation_chunk(cleaned)
 
     def _trim_translation_history(self) -> None:
         doc = self._translation_view.document()

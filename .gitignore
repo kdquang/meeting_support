@@ -6,6 +6,8 @@ context/today_update.md
 context/docs/*
 !context/docs/.gitkeep
 transcripts/
+usage/
+ab_translation_report.md
 t_i_li_u_c_t_d_n_teams_copilot.md
 
 # Python

@@ -1,4 +1,4 @@
-"""Deepgram Nova-3 Streaming WebSocket STT client using aiohttp."""
+"""Deepgram Nova-3 Streaming WebSocket STT client using aiohttp (D2, D3, D4, T1 + Smart Tail Split)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import json
 import logging
+import re
 import time
 from urllib.parse import urlencode
 
@@ -19,10 +20,82 @@ logger = logging.getLogger(__name__)
 UtteranceCallback = Callable[[str, SpeakerLabel], Awaitable[None] | None]
 InterimCallback = Callable[[str, SpeakerLabel], Awaitable[None] | None]
 StatusCallback = Callable[[str], Awaitable[None] | None]
+AudioBytesCallback = Callable[[int, SpeakerLabel], None]
 
-# Flush continuous speech early if a finalized segment buffer gets long (for responsive subtitles)
+# Sentence/clause segmentation thresholds
 MAX_BUFFERED_WORDS_BEFORE_FLUSH = 22
+MIN_WORDS_FOR_SPEECH_FINAL_FLUSH = 12
+MIN_WORDS_FOR_CLAUSE_SPLIT = 14
+MIN_WORDS_BEFORE_CLAUSE_BREAK = 8
+MIN_WORDS_FOR_SENTENCE_FLUSH = 3
+STALE_TAIL_FLUSH_SEC = 2.5
 MAX_KEYTERMS = 80
+
+# Match sentence-ending punctuation (. ? !) not immediately preceded by a digit (avoids 3.5 / v1.0)
+_SENTENCE_END_RE = re.compile(r"(?<!\d)[.?!]+[\"')\]}»”’]*(?=\s|$)")
+_CLAUSE_BREAK_RE = re.compile(r"[,;:—–](?=\s|$)")
+
+
+def split_ready_and_tail(
+    final_parts: list[str],
+    speech_final: bool,
+    from_finalize: bool = False,
+) -> tuple[str, list[str]]:
+    """Extract ready-to-translate complete sentence(s) while retaining any unfinished tail.
+
+    Fixes two real-world streaming issues at once:
+    1. When Deepgram emits '[complete sentence]. Let me just', flushes '[complete sentence].'
+       immediately and keeps 'Let me just' to join cleanly with 'walk me through the steps.'
+    2. Prevents T1 fragment-merging from holding complete sentences or clumping 3-4 sentences.
+    """
+    full_text = " ".join(p.strip() for p in final_parts if p.strip()).strip()
+    if not full_text:
+        return "", []
+
+    if from_finalize:
+        return full_text, []
+
+    words = full_text.split()
+    word_count = len(words)
+
+    # 1. Check for sentence-ending punctuation anywhere inside the buffered text
+    sentence_matches = list(_SENTENCE_END_RE.finditer(full_text))
+    if sentence_matches:
+        last_end = sentence_matches[-1].end()
+        ready = full_text[:last_end].strip()
+        tail = full_text[last_end:].strip()
+        ready_words = len(ready.split())
+        if ready_words >= MIN_WORDS_FOR_SENTENCE_FLUSH or speech_final:
+            return ready, ([tail] if tail else [])
+
+    # 2. T1: On speech_final without sentence punctuation, flush only if >= 12 words
+    if speech_final and word_count >= MIN_WORDS_FOR_SPEECH_FINAL_FLUSH:
+        return full_text, []
+
+    # 3. Long run-on without sentence punctuation: split cleanly at last comma/clause break
+    if word_count >= MIN_WORDS_FOR_CLAUSE_SPLIT:
+        clause_matches = list(_CLAUSE_BREAK_RE.finditer(full_text))
+        for match in reversed(clause_matches):
+            ready = full_text[: match.end()].strip()
+            tail = full_text[match.end() :].strip()
+            if len(ready.split()) >= MIN_WORDS_BEFORE_CLAUSE_BREAK:
+                return ready, ([tail] if tail else [])
+
+    # 4. Hard cap so punctuation-less continuous speech never stalls subtitles
+    if word_count >= MAX_BUFFERED_WORDS_BEFORE_FLUSH:
+        return full_text, []
+
+    return "", [full_text]
+
+
+def _should_flush_final_parts(
+    final_parts: list[str],
+    speech_final: bool,
+    from_finalize: bool = False,
+) -> bool:
+    """Backward-compatible boolean helper indicating whether any ready text should flush."""
+    ready, _ = split_ready_and_tail(final_parts, speech_final=speech_final, from_finalize=from_finalize)
+    return bool(ready)
 
 
 async def _invoke_callback(cb: Callable | None, *args) -> None:
@@ -34,7 +107,7 @@ async def _invoke_callback(cb: Callable | None, *args) -> None:
 
 
 class DeepgramSTTClient:
-    """Streams normalized PCM chunks to Deepgram Nova-3 with silence KeepAlive & auto-reconnect."""
+    """Streams normalized PCM chunks to Deepgram Nova-3 with Finalize, KeepAlive, byte counter & reconnect."""
 
     def __init__(
         self,
@@ -44,6 +117,7 @@ class DeepgramSTTClient:
         on_utterance: UtteranceCallback | None = None,
         on_interim: InterimCallback | None = None,
         on_status: StatusCallback | None = None,
+        on_audio_bytes: AudioBytesCallback | None = None,
     ) -> None:
         self._settings = settings
         self._glossary_terms = glossary_terms or []
@@ -51,10 +125,20 @@ class DeepgramSTTClient:
         self._on_utterance = on_utterance
         self._on_interim = on_interim
         self._on_status = on_status
+        self._on_audio_bytes = on_audio_bytes
 
+        self._bytes_sent: int = 0
         self._running = False
         self._main_task: asyncio.Task[None] | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+
+    @property
+    def bytes_sent(self) -> int:
+        return self._bytes_sent
+
+    @property
+    def audio_seconds_sent(self) -> float:
+        return self._bytes_sent / 32000.0
 
     def _build_ws_url(self) -> str:
         stt = self._settings.stt
@@ -70,8 +154,9 @@ class DeepgramSTTClient:
             ("endpointing", str(stt.endpointing_ms)),
             ("utterance_end_ms", str(stt.utterance_end_ms)),
         ]
-        for term in self._glossary_terms[:MAX_KEYTERMS]:
-            params.append(("keyterm", term))
+        if stt.use_keyterms:
+            for term in self._glossary_terms[:MAX_KEYTERMS]:
+                params.append(("keyterm", term))
         return f"wss://api.deepgram.com/v1/listen?{urlencode(params)}"
 
     async def start(self, audio_queue: asyncio.Queue[AudioChunk]) -> None:
@@ -137,7 +222,6 @@ class DeepgramSTTClient:
                             task.cancel()
                         await asyncio.gather(*pending, return_exceptions=True)
 
-                        # Re-raise unexpected errors from finished task to trigger backoff
                         for task in done:
                             exc = task.exception()
                             if exc and not isinstance(exc, asyncio.CancelledError):
@@ -166,13 +250,18 @@ class DeepgramSTTClient:
     ) -> None:
         keepalive_sec = self._settings.stt.keepalive_sec
         last_tx_ts = time.monotonic()
+        was_speech = False
 
         while self._running and not ws.closed:
             try:
                 chunk = await asyncio.wait_for(audio_queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 now = time.monotonic()
-                if (now - last_tx_ts) >= keepalive_sec:
+                if was_speech:
+                    await ws.send_str(json.dumps({"type": "Finalize"}))
+                    was_speech = False
+                    last_tx_ts = now
+                elif (now - last_tx_ts) >= keepalive_sec:
                     await ws.send_str(json.dumps({"type": "KeepAlive"}))
                     last_tx_ts = now
                 continue
@@ -183,15 +272,32 @@ class DeepgramSTTClient:
             now = time.monotonic()
             if chunk.is_speech:
                 await ws.send_bytes(chunk.pcm)
+                self._bytes_sent += len(chunk.pcm)
+                if self._on_audio_bytes is not None:
+                    self._on_audio_bytes(len(chunk.pcm), self._speaker)
+                was_speech = True
                 last_tx_ts = now
-            elif (now - last_tx_ts) >= keepalive_sec:
-                await ws.send_str(json.dumps({"type": "KeepAlive"}))
-                last_tx_ts = now
+            else:
+                if was_speech:
+                    await ws.send_str(json.dumps({"type": "Finalize"}))
+                    was_speech = False
+                    last_tx_ts = now
+                elif (now - last_tx_ts) >= keepalive_sec:
+                    await ws.send_str(json.dumps({"type": "KeepAlive"}))
+                    last_tx_ts = now
 
     async def _receiver_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         final_parts: list[str] = []
+        stale_timer_task: asyncio.Task[None] | None = None
 
-        async def flush_utterance() -> None:
+        def cancel_stale_timer() -> None:
+            nonlocal stale_timer_task
+            if stale_timer_task and not stale_timer_task.done():
+                stale_timer_task.cancel()
+            stale_timer_task = None
+
+        async def flush_all() -> None:
+            cancel_stale_timer()
             if not final_parts:
                 return
             utterance = " ".join(final_parts).strip()
@@ -199,35 +305,75 @@ class DeepgramSTTClient:
             if utterance:
                 await _invoke_callback(self._on_utterance, utterance, self._speaker)
 
-        async for msg in ws:
-            if not self._running:
-                break
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                try:
-                    data = json.loads(msg.data)
-                except json.JSONDecodeError:
-                    continue
+        def arm_stale_timer() -> None:
+            nonlocal stale_timer_task
+            cancel_stale_timer()
+            if not final_parts:
+                return
 
-                msg_type = data.get("type")
-                if msg_type == "Results":
-                    alts = data.get("channel", {}).get("alternatives", [])
-                    transcript = alts[0].get("transcript", "").strip() if alts else ""
-                    is_final = bool(data.get("is_final", False))
-                    speech_final = bool(data.get("speech_final", False))
+            async def _flush_after_delay() -> None:
+                await asyncio.sleep(STALE_TAIL_FLUSH_SEC)
+                await flush_all()
 
-                    if transcript:
-                        if is_final:
-                            final_parts.append(transcript)
-                            buffered_words = sum(len(p.split()) for p in final_parts)
-                            if speech_final or buffered_words >= MAX_BUFFERED_WORDS_BEFORE_FLUSH:
-                                await flush_utterance()
-                        else:
-                            await _invoke_callback(self._on_interim, transcript, self._speaker)
-                    elif speech_final and final_parts:
-                        await flush_utterance()
-                elif msg_type == "UtteranceEnd":
-                    await flush_utterance()
-            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                break
+            stale_timer_task = asyncio.create_task(_flush_after_delay())
 
-        await flush_utterance()
+        try:
+            async for msg in ws:
+                if not self._running:
+                    break
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+
+                    msg_type = data.get("type")
+                    if msg_type == "Results":
+                        alts = data.get("channel", {}).get("alternatives", [])
+                        transcript = alts[0].get("transcript", "").strip() if alts else ""
+                        is_final = bool(data.get("is_final", False))
+                        speech_final = bool(data.get("speech_final", False))
+                        from_finalize = bool(data.get("from_finalize", False))
+
+                        if transcript:
+                            if is_final:
+                                final_parts.append(transcript)
+                                ready, remaining = split_ready_and_tail(
+                                    final_parts,
+                                    speech_final=speech_final,
+                                    from_finalize=from_finalize,
+                                )
+                                final_parts[:] = remaining
+                                if ready:
+                                    cancel_stale_timer()
+                                    await _invoke_callback(self._on_utterance, ready, self._speaker)
+                                if final_parts:
+                                    arm_stale_timer()
+                                else:
+                                    cancel_stale_timer()
+                            else:
+                                # Show live interim preview (prefixing any carried-over tail for seamless reading)
+                                preview = (
+                                    f"{' '.join(final_parts)} {transcript}".strip()
+                                    if final_parts
+                                    else transcript
+                                )
+                                await _invoke_callback(self._on_interim, preview, self._speaker)
+                        elif from_finalize and final_parts:
+                            await flush_all()
+                        elif speech_final and final_parts:
+                            ready, remaining = split_ready_and_tail(
+                                final_parts, speech_final=True, from_finalize=False
+                            )
+                            final_parts[:] = remaining
+                            if ready:
+                                cancel_stale_timer()
+                                await _invoke_callback(self._on_utterance, ready, self._speaker)
+                            if final_parts:
+                                arm_stale_timer()
+                    elif msg_type == "UtteranceEnd":
+                        await flush_all()
+                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    break
+        finally:
+            await flush_all()

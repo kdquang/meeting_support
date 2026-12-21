@@ -6,11 +6,11 @@ app:
 audio:
   sample_rate: 16000
   channels: 1
-  chunk_ms: 80                    # 2560 bytes/chunk (int16, 16kHz, mono)
-  queue_maxsize: 50               # ~4s buffer max; drops oldest chunk when full
+  chunk_ms: 40                    # 1280 bytes/chunk (int16, 16kHz, mono) — low framing latency
+  queue_maxsize: 100              # ~4s buffer max; drops oldest chunk when full
   silence_rms_threshold: 120      # int16 RMS threshold for silence gating
-  silence_hangover_sec: 1.5       # Keep streaming 1.5s after speech stops so STT finalizes cleanly
-  capture_mic: false              # Set true to also capture your own microphone ([ME])
+  silence_hangover_sec: 0.6       # D3: Send Finalize on speech->silence, saving ~0.9s per pause
+  capture_mic: false              # D1: Mặc định false (an toàn); bật/tắt nhanh bằng nút Mic trên UI
   linux_monitor_device: "@DEFAULT_MONITOR@"
   linux_mic_device: "@DEFAULT_SOURCE@"
   macos_device_keyword: "BlackHole 2ch"
@@ -19,19 +19,36 @@ audio:
 stt:
   provider: "deepgram"
   model: "nova-3"
-  language: "en"                  # Use "multi" for bilingual EN/VI meetings
-  endpointing_ms: 300
+  language: "en"                  # Giữ "en" để tiết kiệm hơn "multi"
+  use_keyterms: true              # D2: Bật/tắt keyterm từ context/glossary.txt
+  endpointing_ms: 200             # Chốt nhịp nói nhanh hơn để tránh Deepgram gom 8-10s mới nhả is_final
   utterance_end_ms: 1000
   keepalive_sec: 5
 
 llm:
   translator_model: "gemini-3.5-flash-lite"
   advisor_model: "gemini-3.5-flash-lite"
+  advisor_thinking_level: "low"   # A2: "low" hoặc "minimal" (chuyển nhanh bằng nút Think trên UI)
   transcript_window_sec: 90       # Recent meeting seconds sent on /suggest
-  cache_ttl_sec: 7200             # 2 hours cache TTL for a meeting session
+  cache_ttl_sec: 2700             # A1: 45 phút, tự gia hạn khi dùng Gợi ý
   cache_min_chars: 8500           # ~2,048 tokens minimum for explicit Gemini Context Caching
   context_dir: "context"
 
 transcript:
   output_dir: "transcripts"       # Thư mục lưu file meeting_YYYY-MM-DD_HH-MM-SS.md khi bấm nút Save
   auto_save_on_exit: true         # Tự động lưu khi đóng app nếu có câu mới chưa được Save
+
+budget:
+  deepgram_daily_soft_usd: 1.50
+  deepgram_daily_hard_usd: 2.00
+  gemini_monthly_soft_usd: 2.50
+  gemini_monthly_hard_usd: 3.00
+  max_session_minutes: 120
+
+pricing:                          # USD (bảo thủ, chỉnh khi nhà cung cấp đổi giá)
+  deepgram_per_min: 0.0077
+  deepgram_keyterm_per_min: 0.0013
+  gemini_input_per_m: 0.30
+  gemini_output_per_m: 2.50       # Đã gồm thinking tokens
+  gemini_cache_read_per_m: 0.03
+  gemini_cache_storage_per_m_hour: 1.00

@@ -1,11 +1,13 @@
-"""Dual LLM Engine: low-latency auto Translator + Context-Grounded Advisor."""
+"""Dual LLM Engine: pipelined Translator (T2-T5) + Lazy-Cached Advisor (A1-A3) + Usage Tracking (B1)."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
+import re
 import time
+from typing import Literal
 
 from google import genai
 from google.genai import types
@@ -14,10 +16,95 @@ from src.config import Settings
 from src.core.context_loader import ContextLoader
 from src.core.prompts import build_advisor_system_prompt, build_translator_prompt
 from src.core.transcript_buffer import TranscriptBuffer
+from src.core.usage_tracker import UsageTracker
 
 logger = logging.getLogger(__name__)
 
 TextChunkCallback = Callable[[str], Awaitable[None] | None]
+StartLineCallback = Callable[[], Awaitable[None] | None]
+ThinkingLevelName = Literal["minimal", "low"]
+
+# Pure vocal fillers skipped entirely (0 API calls)
+TRIVIAL_FILLERS = frozenset(
+    {
+        "um",
+        "uh",
+        "uhh",
+        "umm",
+        "hmm",
+        "hm",
+        "mhm",
+        "mm",
+        "ah",
+        "er",
+        "erm",
+        "huh",
+        "uh-huh",
+        "mm-hmm",
+    }
+)
+
+# T4: Local social-phrase fast-path dictionary (0ms latency, 0 Gemini API calls)
+LOCAL_PHRASE_TRANSLATIONS: dict[str, str] = {
+    "okay": "OK",
+    "ok": "OK",
+    "got it": "Hiểu rồi",
+    "sure": "Được",
+    "yeah": "Ừ",
+    "yes": "Ừ",
+    "yep": "Ừ",
+    "right": "Đúng rồi",
+    "alright": "Được rồi",
+    "all right": "Được rồi",
+    "thank you": "Cảm ơn",
+    "thanks": "Cảm ơn",
+    "no problem": "Không vấn đề gì",
+}
+
+_CLAUSE_SPLIT_RE = re.compile(r"[.?!,;]+")
+
+
+def is_trivial_filler(text: str) -> bool:
+    """Return True if the utterance is solely a non-semantic vocal filler."""
+    normalized = text.strip().lower().strip(".,!?…\"' ")
+    if not normalized:
+        return True
+    words = normalized.split()
+    return all(w.strip(".,!?…\"'") in TRIVIAL_FILLERS for w in words)
+
+
+def try_local_social_translation(text: str) -> str | None:
+    """Translate simple social phrases locally without calling Gemini (T4).
+
+    Applies ONLY when every non-empty clause in the utterance is in
+    LOCAL_PHRASE_TRANSLATIONS or TRIVIAL_FILLERS (e.g. 'Okay. Got it.' -> 'OK. Hiểu rồi.').
+    Returns None if any clause needs real LLM translation.
+    """
+    raw_clauses = [c.strip(" \"'…") for c in _CLAUSE_SPLIT_RE.split(text)]
+    non_empty = [c for c in raw_clauses if c]
+    if not non_empty:
+        return None
+
+    translated_clauses: list[str] = []
+    for clause in non_empty:
+        norm = " ".join(clause.lower().split())
+        if norm in LOCAL_PHRASE_TRANSLATIONS:
+            translated_clauses.append(LOCAL_PHRASE_TRANSLATIONS[norm])
+        elif is_trivial_filler(norm):
+            continue
+        else:
+            return None
+
+    if not translated_clauses:
+        return None
+    return ". ".join(translated_clauses) + "."
+
+
+def _truncate_words(text: str, max_words: int = 25) -> str:
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    return " ".join(words[-max_words:])
 
 
 async def _emit(cb: TextChunkCallback | None, text: str) -> None:
@@ -28,34 +115,80 @@ async def _emit(cb: TextChunkCallback | None, text: str) -> None:
         await res
 
 
+async def _emit_start(cb: StartLineCallback | None) -> None:
+    if cb is None:
+        return
+    res = cb()
+    if asyncio.iscoroutine(res):
+        await res
+
+
 class DualLLMEngine:
-    """Runs independent Translator (auto) and Advisor (manual + cached docs) on Gemini Flash-Lite."""
+    """Runs pipelined Translator (auto) and Lazy-Cached Advisor (manual) with usage tracking."""
 
     def __init__(
         self,
         settings: Settings,
         transcript_buffer: TranscriptBuffer,
         client: genai.Client | None = None,
+        usage_tracker: UsageTracker | None = None,
+        max_concurrent_translations: int = 3,
     ) -> None:
         if client is None and not settings.gemini_api_key:
             raise RuntimeError("Thiếu GEMINI_API_KEY trong file .env.")
         self._settings = settings
         self._client = client or genai.Client(api_key=settings.gemini_api_key)
         self._transcript_buffer = transcript_buffer
-        self._context_loader = ContextLoader(settings, self._client)
+        self._usage_tracker = usage_tracker
+        self._context_loader = ContextLoader(settings, self._client, usage_tracker=usage_tracker)
 
-        # Serialize translations in chronological order so subtitle lines never interleave
-        self._translate_lock = asyncio.Lock()
+        self._translate_sem = asyncio.Semaphore(max_concurrent_translations)
+        self._prev_emit_done: asyncio.Event | None = None
         self._suggest_lock = asyncio.Lock()
-        # Disable thinking by default for ultra-low latency; auto-fallback if model rejects it
-        self._use_zero_thinking = True
+
+        # T5: Per-model thinking disable map (never cross-contaminates translator vs advisor)
+        self._thinking_disabled_by_model: dict[str, bool] = {}
+        # A2: Runtime-toggleable advisor thinking level ("low" | "minimal")
+        self._advisor_thinking_level: ThinkingLevelName = settings.llm.advisor_thinking_level
 
     @property
     def context_loader(self) -> ContextLoader:
         return self._context_loader
 
+    @property
+    def advisor_thinking_level(self) -> ThinkingLevelName:
+        return self._advisor_thinking_level
+
+    def set_advisor_thinking_level(self, level: ThinkingLevelName) -> None:
+        self._advisor_thinking_level = level
+        logger.info("Advisor thinking level set to: %s", level)
+
+    def toggle_advisor_thinking_level(self) -> ThinkingLevelName:
+        new_level: ThinkingLevelName = "minimal" if self._advisor_thinking_level == "low" else "low"
+        self.set_advisor_thinking_level(new_level)
+        return new_level
+
     async def initialize(self) -> None:
-        await self._context_loader.load()
+        await self._context_loader.load(cleanup_orphans=True)
+
+    async def warmup(self) -> None:
+        """Warm up TLS/HTTP2 connection to Gemini right at startup."""
+        t0 = time.perf_counter()
+        try:
+            model = self._settings.llm.translator_model
+            config = types.GenerateContentConfig(
+                max_output_tokens=1,
+                temperature=0.0,
+                thinking_config=self._thinking_config_for(model, level="minimal"),
+            )
+            await self._client.aio.models.generate_content(
+                model=model,
+                contents="ok",
+                config=config,
+            )
+            logger.info("Gemini connection warmed up in %.0fms", (time.perf_counter() - t0) * 1000)
+        except Exception as exc:
+            logger.debug("Warmup skipped/ignored: %s", exc)
 
     async def reload_context(self) -> int:
         ctx = await self._context_loader.reload()
@@ -68,22 +201,36 @@ class DualLLMEngine:
         except Exception as exc:
             logger.debug("Ignoring client close error: %s", exc)
 
-    def _thinking_config(self) -> types.ThinkingConfig | None:
-        if not self._use_zero_thinking:
-            return None
-        return types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
-
-    async def _stream_with_thinking_fallback(
+    def _thinking_config_for(
         self,
+        model: str,
+        level: ThinkingLevelName,
+    ) -> types.ThinkingConfig | None:
+        """Build per-model ThinkingConfig (T5/A2): 2.5 uses thinking_budget, 3.x uses thinking_level."""
+        if self._thinking_disabled_by_model.get(model, False):
+            return None
+        if "2.5" in model:
+            budget = 0 if level == "minimal" else 512
+            return types.ThinkingConfig(thinking_budget=budget)
+        lvl_enum = (
+            types.ThinkingLevel.MINIMAL if level == "minimal" else types.ThinkingLevel.LOW
+        )
+        return types.ThinkingConfig(thinking_level=lvl_enum)
+
+    async def _stream_with_fallback(
+        self,
+        kind: Literal["translate", "advisor"],
         model: str,
         contents: str,
         config: types.GenerateContentConfig,
         on_chunk: TextChunkCallback | None = None,
-    ) -> tuple[str, float, float]:
-        """Stream response, automatically retrying without thinking_config if unsupported."""
+        retries_left: int = 2,
+    ) -> tuple[str, float, float, int]:
+        """Stream response, handling per-model thinking rejection (T5) & transient 503."""
         t0 = time.perf_counter()
         ttft_ms = 0.0
         parts: list[str] = []
+        usage = None
 
         try:
             stream = await self._client.aio.models.generate_content_stream(
@@ -97,74 +244,155 @@ class DualLLMEngine:
                         ttft_ms = (time.perf_counter() - t0) * 1000
                     parts.append(chunk.text)
                     await _emit(on_chunk, chunk.text)
+                if getattr(chunk, "usage_metadata", None) is not None:
+                    usage = chunk.usage_metadata
         except Exception as exc:
             err_lower = str(exc).lower()
-            if config.thinking_config is not None and (
-                "thinking" in err_lower or "invalid_argument" in err_lower or "400" in err_lower
-            ):
-                logger.info("Model %s rejected thinking_config; disabling override.", model)
-                self._use_zero_thinking = False
+            # T5: Only disable thinking for THIS model when the error explicitly mentions "thinking"
+            if config.thinking_config is not None and "thinking" in err_lower:
+                logger.info("Model %s rejected thinking_config; disabling for this model only.", model)
+                self._thinking_disabled_by_model[model] = True
                 config.thinking_config = None
-                return await self._stream_with_thinking_fallback(model, contents, config, on_chunk)
+                return await self._stream_with_fallback(
+                    kind, model, contents, config, on_chunk=on_chunk, retries_left=retries_left
+                )
+            if retries_left > 0 and ("503" in err_lower or "unavailable" in err_lower) and not parts:
+                delay = 0.8 * (3 - retries_left)
+                logger.warning(
+                    "Transient 503 on %s (%s); retrying in %.1fs (%d left)...",
+                    model,
+                    kind,
+                    delay,
+                    retries_left,
+                )
+                await asyncio.sleep(delay)
+                return await self._stream_with_fallback(
+                    kind, model, contents, config, on_chunk=on_chunk, retries_left=retries_left - 1
+                )
             raise
 
         total_ms = (time.perf_counter() - t0) * 1000
-        return "".join(parts).strip(), ttft_ms, total_ms
+        thoughts_tok = 0
+        if usage is not None:
+            prompt_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+            cached_tok = int(getattr(usage, "cached_content_token_count", 0) or 0)
+            out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+            thoughts_tok = int(getattr(usage, "thoughts_token_count", 0) or 0)
+            if self._usage_tracker is not None:
+                self._usage_tracker.add_gemini_usage(
+                    kind=kind,
+                    prompt_tokens=prompt_tok,
+                    cached_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    thoughts_tokens=thoughts_tok,
+                )
+
+        return "".join(parts).strip(), ttft_ms, total_ms, thoughts_tok
+
+    def _build_translation_request(self, cleaned: str) -> tuple[str, types.GenerateContentConfig]:
+        """Always include last THEM utterance (max 25 words) as [PREV] context (T2)."""
+        recent_them = self._transcript_buffer.get_recent_by_speaker("THEM", limit=2)
+        prev_candidates = [s for s in recent_them if s != cleaned]
+        if prev_candidates:
+            prev_text = _truncate_words(prev_candidates[-1], max_words=25)
+            user_prompt = f"[PREV] {prev_text}\n[NOW] {cleaned}"
+        else:
+            user_prompt = f"[NOW] {cleaned}"
+
+        model = self._settings.llm.translator_model
+        system_instruction = build_translator_prompt(self._context_loader.context.glossary_terms)
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.1,
+            max_output_tokens=160,
+            thinking_config=self._thinking_config_for(model, level="minimal"),
+        )
+        return user_prompt, config
 
     async def translate_utterance(
         self,
         utterance: str,
         on_chunk: TextChunkCallback | None = None,
+        on_start: StartLineCallback | None = None,
     ) -> str:
-        """Translate a finalized English utterance to concise Vietnamese (no heavy docs attached)."""
+        """Translate a finalized English utterance (local fast-path T4 or pipelined LLM T2/T3)."""
         cleaned = utterance.strip()
-        if not cleaned:
+        if not cleaned or is_trivial_filler(cleaned):
             return ""
 
-        async with self._translate_lock:
-            recent = self._transcript_buffer.get_recent_sentences(limit=3)
-            # Exclude the current utterance if already appended at the tail
-            prev_sentences = [s for s in recent[:-1] if s != cleaned][-2:] if recent else []
+        # Reserve chronological emission slot synchronously before any await
+        prev_done = self._prev_emit_done
+        my_done = asyncio.Event()
+        self._prev_emit_done = my_done
 
-            if prev_sentences:
-                context_hint = " | ".join(prev_sentences)
-                user_prompt = (
-                    f"Ngữ cảnh câu trước (chỉ để hiểu đại từ, KHÔNG dịch lại): {context_hint}\n"
-                    f"Câu cần dịch: {cleaned}"
+        # T4: Zero-latency local social phrase translation (still respects chronological order)
+        local_vi = try_local_social_translation(cleaned)
+        if local_vi is not None:
+            try:
+                if prev_done is not None and not prev_done.is_set():
+                    await prev_done.wait()
+                await _emit_start(on_start)
+                await _emit(on_chunk, local_vi)
+                return local_vi
+            finally:
+                my_done.set()
+
+        user_prompt, config = self._build_translation_request(cleaned)
+        pending_chunks: list[str] = []
+        started = False
+
+        async def _emit_ordered(chunk_text: str) -> None:
+            nonlocal started
+            if prev_done is not None and not prev_done.is_set():
+                pending_chunks.append(chunk_text)
+                return
+            if not started:
+                started = True
+                await _emit_start(on_start)
+                if pending_chunks:
+                    for buffered in pending_chunks:
+                        await _emit(on_chunk, buffered)
+                    pending_chunks.clear()
+            await _emit(on_chunk, chunk_text)
+
+        try:
+            async with self._translate_sem:
+                translated, ttft_ms, total_ms, thoughts_tok = await self._stream_with_fallback(
+                    kind="translate",
+                    model=self._settings.llm.translator_model,
+                    contents=user_prompt,
+                    config=config,
+                    on_chunk=_emit_ordered,
                 )
-            else:
-                user_prompt = cleaned
 
-            system_instruction = build_translator_prompt(
-                self._context_loader.context.glossary_terms
-            )
-            config = types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=0.1,
-                max_output_tokens=220,
-                thinking_config=self._thinking_config(),
-            )
+            if prev_done is not None and not prev_done.is_set():
+                await prev_done.wait()
 
-            translated, ttft_ms, total_ms = await self._stream_with_thinking_fallback(
-                model=self._settings.llm.translator_model,
-                contents=user_prompt,
-                config=config,
-                on_chunk=on_chunk,
-            )
+            if pending_chunks:
+                if not started:
+                    started = True
+                    await _emit_start(on_start)
+                for buffered in pending_chunks:
+                    await _emit(on_chunk, buffered)
+                pending_chunks.clear()
+
             logger.debug(
-                "Translated in %.0fms (TTFT=%.0fms): %s",
+                "Translated in %.0fms (TTFT=%.0fms, thoughts=%d): %s",
                 total_ms,
                 ttft_ms,
+                thoughts_tok,
                 translated,
             )
             return translated
+        finally:
+            my_done.set()
 
     async def generate_suggestions(
         self,
         on_chunk: TextChunkCallback | None = None,
         override_transcript: str | None = None,
     ) -> str:
-        """Generate 2 English reply suggestions grounded in loaded project docs & recent transcript."""
+        """Generate 2 English reply suggestions grounded in docs & recent transcript (A1/A2/A3)."""
         transcript = (
             override_transcript.strip()
             if override_transcript is not None
@@ -176,47 +404,52 @@ class DualLLMEngine:
             return notice
 
         async with self._suggest_lock:
+            # A1: Lazy cache — first call uses inline & starts background cache; later calls use cache
+            cache_name = await self._context_loader.ensure_cache_fresh()
             ctx = self._context_loader.context
+            model = self._settings.llm.advisor_model
+            thinking_cfg = self._thinking_config_for(model, level=self._advisor_thinking_level)
+
             query_prompt = (
                 f"Đoạn hội thoại gần nhất ({self._settings.llm.transcript_window_sec}s):\n"
                 f"{transcript}\n\n"
                 "Hãy đề xuất 2 phương án trả lời tiếng Anh cho tôi ngay bây giờ."
             )
 
-            if ctx.cache_name:
+            if cache_name:
                 config = types.GenerateContentConfig(
-                    cached_content=ctx.cache_name,
+                    cached_content=cache_name,
                     temperature=0.2,
-                    max_output_tokens=320,
-                    thinking_config=self._thinking_config(),
+                    max_output_tokens=1024,
+                    thinking_config=thinking_cfg,
                 )
                 contents = query_prompt
             else:
                 config = types.GenerateContentConfig(
                     system_instruction=build_advisor_system_prompt(),
                     temperature=0.2,
-                    max_output_tokens=320,
-                    thinking_config=self._thinking_config(),
+                    max_output_tokens=1024,
+                    thinking_config=thinking_cfg,
                 )
                 if ctx.combined_text:
-                    # Keep document block as a stable prefix so Gemini implicit caching can kick in
                     contents = f"{ctx.combined_text}\n\n{query_prompt}"
                 else:
-                    contents = (
-                        "=== CHƯA NẠP TÀI LIỆU DỰ ÁN NÀO ===\n\n"
-                        f"{query_prompt}"
-                    )
+                    contents = f"=== CHƯA NẠP TÀI LIỆU DỰ ÁN NÀO ===\n\n{query_prompt}"
 
-            result, ttft_ms, total_ms = await self._stream_with_thinking_fallback(
-                model=self._settings.llm.advisor_model,
+            result, ttft_ms, total_ms, thoughts_tok = await self._stream_with_fallback(
+                kind="advisor",
+                model=model,
                 contents=contents,
                 config=config,
                 on_chunk=on_chunk,
             )
-            logger.info(
-                "Advisor suggestion ready in %.0fms (TTFT=%.0fms, explicit_cache=%s)",
+            log_fn = logger.warning if ttft_ms > 2500.0 else logger.info
+            log_fn(
+                "Advisor ready in %.0fms (TTFT=%.0fms, level=%s, thoughts=%d, explicit_cache=%s)",
                 total_ms,
                 ttft_ms,
-                ctx.explicit_cache_used,
+                self._advisor_thinking_level,
+                thoughts_tok,
+                bool(cache_name),
             )
             return result

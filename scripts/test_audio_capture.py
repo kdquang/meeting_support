@@ -36,7 +36,7 @@ def run_self_test() -> int:
     settings = load_settings()
     assert settings.audio.sample_rate == 16000
     assert settings.audio.channels == 1
-    assert settings.audio.chunk_bytes == 2560, f"Expected 2560, got {settings.audio.chunk_bytes}"
+    assert settings.audio.chunk_bytes == settings.audio.chunk_samples * settings.audio.channels * 2
     assert settings.llm.translator_model == "gemini-3.5-flash-lite"
     print(f"  [PASS] Config loaded: {settings.audio.sample_rate}Hz, {settings.audio.chunk_ms}ms ({settings.audio.chunk_bytes}B)")
 

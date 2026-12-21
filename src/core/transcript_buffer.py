@@ -56,6 +56,15 @@ class TranscriptBuffer:
         entries = self.get_recent_entries(now=now)
         return [e.text for e in entries[-limit:]] if limit > 0 else []
 
+    def get_recent_by_speaker(
+        self,
+        speaker: SpeakerLabel,
+        limit: int = 2,
+        now: float | None = None,
+    ) -> list[str]:
+        entries = [e.text for e in self.get_recent_entries(now=now) if e.speaker == speaker]
+        return entries[-limit:] if limit > 0 else []
+
     def clear(self) -> None:
         self._entries.clear()
 

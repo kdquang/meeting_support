@@ -133,10 +133,12 @@ Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`, sau đó chạy a
    - Ghi nhanh tiến độ/blocker mới nhất vào `context/today_update.md` *(luôn được ưu tiên cao nhất nếu có mâu thuẫn với tài liệu cũ)*.
    - Ghi thuật ngữ chuyên ngành/tên riêng vào `context/glossary.txt` (mỗi dòng 1 từ/cụm).
 2. **Trong buổi họp:**
-   - Phụ đề tiếng Việt chạy tự động ở khung trên.
+   - Phụ đề tiếng Việt chạy tự động ở khung trên (các câu xã giao ngắn như `OK`, `Got it`, `Thanks` dịch cục bộ 0ms không tốn API).
    - Bấm **`Ctrl + Alt + Space`** (hoặc nút **`Gợi ý`**) để nhận 2 câu trả lời tiếng Anh ở khung dưới.
-   - Bấm nút **`Save`** bất kỳ lúc nào để lưu snapshot toàn bộ hội thoại tiếng Anh tính đến hiện tại vào `transcripts/meeting_YYYY-MM-DD_HH-MM-SS.md` (**không mất state hiện tại**).
-   - Khi đóng app, nếu có câu mới chưa lưu, app sẽ **tự động lưu** để tránh quên.
+   - Nút **`Mic: OFF / ON`** trên Header: mặc định tắt (`OFF`); bấm **`Mic: ON`** khi bạn **đang đeo tai nghe** để thu thêm lời chính bạn nói (`[ME]`) giúp AI hiểu đủ ngữ cảnh 2 chiều (lưu ý: nếu dùng loa ngoài thì để `OFF` tránh vọng tiếng).
+   - Nút **`Think: Low / Fast`** trên Header: chuyển nhanh mức suy luận của luồng Gợi ý (`Low` bám tài liệu chắc hơn ↔ `Fast` siêu nhanh).
+   - Nút **`Save`** lưu snapshot hội thoại tiếng Anh vào `transcripts/meeting_YYYY-MM-DD_HH-MM-SS.md` (**không mất state**); khi đóng app sẽ tự động lưu nếu có câu mới chưa Save.
+   - Thanh chi phí nhỏ dưới Header hiển thị tiền thực tế hôm nay & tháng này (lưu trong `usage/usage_YYYY-MM.json`, tự Pause nếu vượt trần ngày hoặc quá `max_session_minutes` trong `config.yaml`).
 3. **Tùy chọn nâng cao (`config.yaml`):**
-   - Đổi `audio.capture_mic: true` nếu muốn thu thêm giọng micro của chính bạn (`[ME]`) cho ngữ cảnh hội thoại 2 chiều.
-   - Đổi `llm.transcript_window_sec` (mặc định `90` giây) để điều chỉnh độ dài hội thoại gửi kèm khi bấm gợi ý.
+   - Chỉnh trần ngân sách & đơn giá trong mục `budget:` và `pricing:`.
+   - Chỉnh `llm.transcript_window_sec` (mặc định `90` giây) hoặc `stt.use_keyterms` (`true`/`false`).

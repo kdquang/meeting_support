@@ -23,12 +23,22 @@ from src.core.trigger_server import TriggerServer
 
 
 async def test_trigger_server() -> None:
-    print("1. Testing TriggerServer (POST-only, CSRF rejection, debounce)...")
+    print("1. Testing TriggerServer (POST-only, CSRF rejection, delegated debounce A4)...")
     events: list[str] = []
+    suggest_calls = 0
+
+    def handle_suggest() -> bool:
+        nonlocal suggest_calls
+        suggest_calls += 1
+        if suggest_calls > 1:
+            return False  # Simulate app-level single debounce (A4)
+        events.append("suggest")
+        return True
+
     cfg = AppConfig(http_host="127.0.0.1", http_port=18765, suggest_debounce_sec=1.5)
     server = TriggerServer(
         config=cfg,
-        on_suggest=lambda: events.append("suggest"),
+        on_suggest=handle_suggest,
         on_toggle_hide=lambda: events.append("hide"),
         on_toggle_pause=lambda: events.append("pause"),
         on_reload_context=lambda: events.append("reload"),
