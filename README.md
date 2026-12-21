@@ -2,15 +2,17 @@
 
 Trợ lý họp kỹ thuật thời gian thực siêu nhẹ cho **Microsoft Teams (Web & Desktop), Google Meet, Zoom, Slack Huddle...** — chạy mượt trên **Ubuntu, macOS và Windows 10/11 không cần GPU**.
 
-- **STT:** Deepgram Nova-3 Streaming (WebSocket, tận dụng $200 free credit cho tài khoản mới)
+- **STT:** Deepgram Nova-3 Streaming (WebSocket) + **tự động dự phòng bằng AssemblyAI Universal-Streaming v3** nếu Deepgram thiếu key hoặc lỗi `401/402/403`
 - **Dịch phụ đề & Gợi ý trả lời từ tài liệu dự án:** `gemini-3.5-flash-lite` (Hybrid Mode: ưu tiên `today_update.md`, chống bịa số liệu nội bộ, hỗ trợ kiến thức kỹ thuật chung)
 - **Overlay UI:** PySide6 + `qasync` (Always-on-top, 2 khung kéo giãn, nút **Save** snapshot hội thoại tiếng Anh + tự động lưu khi thoát, tự ẩn khi share màn hình trên macOS & Windows 10/11)
 
 ---
 
-## 1. Chuẩn bị 2 API Key (Miễn phí để bắt đầu)
+## 1. Chuẩn bị API Key (Miễn phí để bắt đầu)
 
-1. **`DEEPGRAM_API_KEY`:** Đăng ký tại [console.deepgram.com](https://console.deepgram.com) (tặng sẵn $200 free credit, không cần thẻ tín dụng) → tạo API Key.
+1. **`DEEPGRAM_API_KEY` (hoặc dùng `ASSEMBLYAI_API_KEY` làm nguồn dự phòng / thay thế):**
+   - Deepgram: Đăng ký tại [console.deepgram.com](https://console.deepgram.com) → tạo API Key.
+   - AssemblyAI (dự phòng tự động hoặc chạy chính): Đăng ký tại [assemblyai.com/dashboard](https://www.assemblyai.com/dashboard) (có sẵn \$50 free credit, ~\$0.15/giờ streaming) → copy API Key dán vào `ASSEMBLYAI_API_KEY` trong `.env`.
 2. **`GEMINI_API_KEY`:** Tạo tại [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
 
 ---

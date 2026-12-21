@@ -42,6 +42,57 @@ class LoadedContext:
     def doc_count(self) -> int:
         return len(self.file_names)
 
+    @property
+    def est_tokens(self) -> int:
+        return max(0, self.char_count // 4)
+
+
+def _snapshot_context_mtimes(context_dir: Path) -> dict[str, tuple[int, int]]:
+    """Cheaply capture (mtime_ns, size) of today_update.md, glossary.txt, and docs/*."""
+    snap: dict[str, tuple[int, int]] = {}
+    for rel in ("today_update.md", "glossary.txt"):
+        p = context_dir / rel
+        if p.exists() and p.is_file():
+            try:
+                st = p.stat()
+                snap[rel] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+
+    docs_dir = context_dir / "docs"
+    if docs_dir.exists() and docs_dir.is_dir():
+        try:
+            for file_path in sorted(docs_dir.iterdir()):
+                if not file_path.is_file() or file_path.name.startswith("."):
+                    continue
+                if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                try:
+                    st = file_path.stat()
+                    snap[f"docs/{file_path.name}"] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return snap
+
+
+def _is_permanent_cache_error(exc: Exception) -> bool:
+    """Distinguish permanent API/Free-Tier rejections from transient 503/network errors."""
+    msg = str(exc).lower()
+    permanent_markers = (
+        "400",
+        "403",
+        "404",
+        "permission",
+        "not supported",
+        "free tier",
+        "invalid_argument",
+        "minimum",
+        "too small",
+    )
+    return any(m in msg for m in permanent_markers)
+
 
 def _read_document_text(path: Path) -> str:
     suffix = path.suffix.lower()
@@ -126,13 +177,27 @@ class ContextLoader:
         self._client = client
         self._usage_tracker = usage_tracker
         self._context = LoadedContext()
+        self._file_mtimes: dict[str, tuple[int, int]] = {}
         self._cache_attempted = False
         self._cache_unavailable = False
         self._bg_cache_task: asyncio.Task[None] | None = None
+        self._bg_orphan_task: asyncio.Task[None] | None = None
 
     @property
     def context(self) -> LoadedContext:
         return self._context
+
+    def has_context_changed(self) -> bool:
+        """Return True if any file in context/ (today_update.md, docs/*, glossary.txt) changed on disk."""
+        return _snapshot_context_mtimes(self._settings.context_path) != self._file_mtimes
+
+    async def ensure_fresh_before_suggest(self) -> bool:
+        """Auto-reload context if files changed on disk since last load. Returns True if reloaded."""
+        if not self.has_context_changed():
+            return False
+        logger.info("Detected change in context/ files; auto-reloading before Suggest...")
+        await self.reload()
+        return True
 
     async def cleanup_orphan_caches(self) -> int:
         """Delete leftover caches with our display_name from crashed/killed previous runs (A1)."""
@@ -152,13 +217,24 @@ class ContextLoader:
             logger.debug("Orphan cache scan skipped: %s", exc)
         return deleted
 
-    async def load(self, cleanup_orphans: bool = True) -> LoadedContext:
+    async def load(
+        self,
+        cleanup_orphans: bool = True,
+        background_orphan_cleanup: bool = False,
+    ) -> LoadedContext:
         """Load context files from disk into RAM ONLY (A1: do NOT create remote cache at startup)."""
         await self.cleanup()
         if cleanup_orphans:
-            await self.cleanup_orphan_caches()
+            if background_orphan_cleanup:
+                self._bg_orphan_task = asyncio.create_task(
+                    self.cleanup_orphan_caches(),
+                    name="orphan-cache-cleanup",
+                )
+            else:
+                await self.cleanup_orphan_caches()
 
         context_dir = self._settings.context_path
+        self._file_mtimes = _snapshot_context_mtimes(context_dir)
         glossary_terms = load_glossary(context_dir)
         combined_text, file_names = load_context_documents(context_dir)
 
@@ -170,11 +246,18 @@ class ContextLoader:
         self._cache_attempted = False
         self._cache_unavailable = False
         logger.info(
-            "Loaded %d doc(s) (%d chars, %d glossary terms). Context Cache will be created lazily on first Suggest.",
+            "Loaded %d doc(s) (%d chars, ~%d est. tokens, %d glossary terms). "
+            "Context Cache will be created lazily on first Suggest.",
             self._context.doc_count,
             self._context.char_count,
+            self._context.est_tokens,
             len(glossary_terms),
         )
+        if self._context.est_tokens > 50_000:
+            logger.warning(
+                "Large meeting context detected (~%d tokens). Consider trimming large PDFs in context/docs/.",
+                self._context.est_tokens,
+            )
         return self._context
 
     def should_use_lazy_cache(self) -> bool:
@@ -235,11 +318,19 @@ class ContextLoader:
                 ttl_sec,
             )
         except Exception as exc:
-            self._cache_unavailable = True
-            logger.info(
-                "Explicit Context Cache unavailable (%s); continuing with stable inline prefix.",
-                exc,
-            )
+            if _is_permanent_cache_error(exc):
+                self._cache_unavailable = True
+                logger.info(
+                    "Explicit Context Cache unavailable (%s); continuing with stable inline prefix.",
+                    exc,
+                )
+            else:
+                # Transient error (503/timeout) -> allow retrying on a later Suggest
+                self._cache_attempted = False
+                logger.warning(
+                    "Transient error creating Context Cache (%s); will retry on next Suggest.",
+                    exc,
+                )
 
     async def ensure_cache_fresh(self) -> str | None:
         """Return active cache name if ready (extending TTL if < 5 min left); else trigger lazy create."""
@@ -287,13 +378,15 @@ class ContextLoader:
         return await self.load(cleanup_orphans=False)
 
     async def cleanup(self) -> None:
-        if self._bg_cache_task and not self._bg_cache_task.done():
-            self._bg_cache_task.cancel()
-            try:
-                await self._bg_cache_task
-            except asyncio.CancelledError:
-                pass
-        self._bg_cache_task = None
+        for attr in ("_bg_cache_task", "_bg_orphan_task"):
+            task = getattr(self, attr)
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            setattr(self, attr, None)
 
         ctx = self._context
         cache_name = ctx.cache_name

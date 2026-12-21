@@ -52,6 +52,38 @@ class TranscriptBuffer:
         entries = self.get_recent_entries(now=now)
         return "\n".join(f"[{e.speaker}]: {e.text}" for e in entries)
 
+    def format_for_advisor(
+        self,
+        pending_text: str = "",
+        pending_speaker: SpeakerLabel = "THEM",
+        recent_focus_count: int = 3,
+        now: float | None = None,
+    ) -> tuple[str, str]:
+        """Split rolling window into (earlier_context, latest_focus) including live pending speech.
+
+        Prevents the Advisor from getting distracted by older questions in the 90s window and
+        captures the exact question just asked even before Deepgram finalizes/flushes it.
+        """
+        entries = self.get_recent_entries(now=now)
+        lines = [f"[{e.speaker}]: {e.text}" for e in entries]
+
+        cleaned_pending = " ".join(pending_text.split()).strip()
+        if cleaned_pending:
+            last_text = entries[-1].text.strip().lower() if entries else ""
+            if cleaned_pending.lower() != last_text:
+                lines.append(f"[{pending_speaker} (vừa nói/chưa chốt)]: {cleaned_pending}")
+
+        if not lines:
+            return "", ""
+
+        focus_n = max(1, recent_focus_count)
+        if len(lines) <= focus_n:
+            return "", "\n".join(lines)
+
+        earlier = "\n".join(lines[:-focus_n])
+        latest = "\n".join(lines[-focus_n:])
+        return earlier, latest
+
     def get_recent_sentences(self, limit: int = 2, now: float | None = None) -> list[str]:
         entries = self.get_recent_entries(now=now)
         return [e.text for e in entries[-limit:]] if limit > 0 else []

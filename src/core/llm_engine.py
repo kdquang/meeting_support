@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 import logging
 import re
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from google import genai
 from google.genai import types
@@ -22,7 +22,14 @@ logger = logging.getLogger(__name__)
 
 TextChunkCallback = Callable[[str], Awaitable[None] | None]
 StartLineCallback = Callable[[], Awaitable[None] | None]
+MetaCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 ThinkingLevelName = Literal["minimal", "low"]
+
+
+def _afc_disabled_config() -> Any:
+    """Disable unused Automatic Function Calling to avoid SDK overhead and log noise."""
+    afc_cls = getattr(types, "AutomaticFunctionCallingConfig", None)
+    return afc_cls(disable=True) if afc_cls is not None else None
 
 # Pure vocal fillers skipped entirely (0 API calls)
 TRIVIAL_FILLERS = frozenset(
@@ -168,8 +175,11 @@ class DualLLMEngine:
         self.set_advisor_thinking_level(new_level)
         return new_level
 
-    async def initialize(self) -> None:
-        await self._context_loader.load(cleanup_orphans=True)
+    async def initialize(self, background_orphan_cleanup: bool = False) -> None:
+        await self._context_loader.load(
+            cleanup_orphans=True,
+            background_orphan_cleanup=background_orphan_cleanup,
+        )
 
     async def warmup(self) -> None:
         """Warm up TLS/HTTP2 connection to Gemini right at startup."""
@@ -180,6 +190,7 @@ class DualLLMEngine:
                 max_output_tokens=1,
                 temperature=0.0,
                 thinking_config=self._thinking_config_for(model, level="minimal"),
+                automatic_function_calling=_afc_disabled_config(),
             )
             await self._client.aio.models.generate_content(
                 model=model,
@@ -221,7 +232,7 @@ class DualLLMEngine:
         self,
         kind: Literal["translate", "advisor"],
         model: str,
-        contents: str,
+        contents: Any,
         config: types.GenerateContentConfig,
         on_chunk: TextChunkCallback | None = None,
         retries_left: int = 2,
@@ -306,6 +317,7 @@ class DualLLMEngine:
             temperature=0.1,
             max_output_tokens=160,
             thinking_config=self._thinking_config_for(model, level="minimal"),
+            automatic_function_calling=_afc_disabled_config(),
         )
         return user_prompt, config
 
@@ -387,52 +399,90 @@ class DualLLMEngine:
         finally:
             my_done.set()
 
+    def _build_advisor_query_prompt(
+        self,
+        earlier_context: str,
+        latest_focus: str,
+        user_hint: str = "",
+    ) -> str:
+        sections: list[str] = []
+        if earlier_context:
+            sections.append(
+                f"[BỐI CẢNH TRƯỚC ĐÓ (trong {self._settings.llm.transcript_window_sec}s gần nhất)]:\n"
+                f"{earlier_context}"
+            )
+        if latest_focus:
+            sections.append(f"[PHÁT NGÔN MỚI NHẤT CẦN TRẢ LỜI]:\n{latest_focus}")
+        cleaned_hint = " ".join(user_hint.split()).strip()
+        if cleaned_hint:
+            sections.append(f"[Ý ĐỊNH TRẢ LỜI CỦA TÔI]:\n{cleaned_hint}")
+        sections.append("Hãy đề xuất 2 phương án trả lời tiếng Anh tự nhiên để tôi nói ngay bây giờ.")
+        return "\n\n".join(sections)
+
     async def generate_suggestions(
         self,
         on_chunk: TextChunkCallback | None = None,
         override_transcript: str | None = None,
+        pending_utterance: str = "",
+        user_hint: str = "",
+        on_meta: MetaCallback | None = None,
     ) -> str:
-        """Generate 2 English reply suggestions grounded in docs & recent transcript (A1/A2/A3)."""
-        transcript = (
-            override_transcript.strip()
-            if override_transcript is not None
-            else self._transcript_buffer.get_recent_transcript()
-        )
-        if not transcript:
+        """Generate 2 English reply suggestions grounded in docs, live speech & optional user hint."""
+        cleaned_hint = " ".join(user_hint.split()).strip()
+        if override_transcript is not None:
+            earlier_ctx = ""
+            latest_focus = override_transcript.strip()
+        else:
+            earlier_ctx, latest_focus = self._transcript_buffer.format_for_advisor(
+                pending_text=pending_utterance,
+                pending_speaker="THEM",
+                recent_focus_count=3,
+            )
+
+        if not latest_focus and not cleaned_hint:
             notice = "(Chưa có đoạn hội thoại gần đây để gợi ý trả lời)"
             await _emit(on_chunk, notice)
             return notice
 
         async with self._suggest_lock:
+            # Auto-reload if user edited context/today_update.md or docs/ mid-meeting
+            reloaded = await self._context_loader.ensure_fresh_before_suggest()
             # A1: Lazy cache — first call uses inline & starts background cache; later calls use cache
             cache_name = await self._context_loader.ensure_cache_fresh()
             ctx = self._context_loader.context
             model = self._settings.llm.advisor_model
             thinking_cfg = self._thinking_config_for(model, level=self._advisor_thinking_level)
 
-            query_prompt = (
-                f"Đoạn hội thoại gần nhất ({self._settings.llm.transcript_window_sec}s):\n"
-                f"{transcript}\n\n"
-                "Hãy đề xuất 2 phương án trả lời tiếng Anh cho tôi ngay bây giờ."
+            query_prompt = self._build_advisor_query_prompt(
+                earlier_context=earlier_ctx,
+                latest_focus=latest_focus,
+                user_hint=cleaned_hint,
             )
 
+            afc_cfg = _afc_disabled_config()
             if cache_name:
                 config = types.GenerateContentConfig(
                     cached_content=cache_name,
                     temperature=0.2,
                     max_output_tokens=1024,
                     thinking_config=thinking_cfg,
+                    automatic_function_calling=afc_cfg,
                 )
-                contents = query_prompt
+                contents: Any = query_prompt
             else:
                 config = types.GenerateContentConfig(
                     system_instruction=build_advisor_system_prompt(),
                     temperature=0.2,
                     max_output_tokens=1024,
                     thinking_config=thinking_cfg,
+                    automatic_function_calling=afc_cfg,
                 )
                 if ctx.combined_text:
-                    contents = f"{ctx.combined_text}\n\n{query_prompt}"
+                    # Separate static docs Part from dynamic query Part to maximize Implicit Caching
+                    contents = [
+                        types.Part.from_text(text=ctx.combined_text),
+                        types.Part.from_text(text=query_prompt),
+                    ]
                 else:
                     contents = f"=== CHƯA NẠP TÀI LIỆU DỰ ÁN NÀO ===\n\n{query_prompt}"
 
@@ -445,11 +495,25 @@ class DualLLMEngine:
             )
             log_fn = logger.warning if ttft_ms > 2500.0 else logger.info
             log_fn(
-                "Advisor ready in %.0fms (TTFT=%.0fms, level=%s, thoughts=%d, explicit_cache=%s)",
+                "Advisor ready in %.0fms (TTFT=%.0fms, level=%s, thoughts=%d, explicit_cache=%s, reloaded=%s)",
                 total_ms,
                 ttft_ms,
                 self._advisor_thinking_level,
                 thoughts_tok,
                 bool(cache_name),
+                reloaded,
             )
+            if on_meta is not None:
+                meta_res = on_meta(
+                    {
+                        "ttft_ms": ttft_ms,
+                        "total_ms": total_ms,
+                        "level": self._advisor_thinking_level,
+                        "explicit_cache": bool(cache_name),
+                        "thoughts_tokens": thoughts_tok,
+                        "reloaded": reloaded,
+                    }
+                )
+                if asyncio.iscoroutine(meta_res):
+                    await meta_res
             return result

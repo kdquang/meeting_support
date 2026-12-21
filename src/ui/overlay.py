@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import html
+import platform
+import re
+
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QMouseEvent, QTextCursor
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QKeyEvent,
+    QMouseEvent,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QSizeGrip,
     QSplitter,
@@ -125,6 +139,46 @@ QTextEdit#SuggestionView {
     padding: 6px 8px;
     selection-background-color: #10B981;
 }
+QLabel#SuggestMetaLabel {
+    color: #94A3B8;
+    font-size: 10px;
+    padding-right: 4px;
+}
+QPushButton#HistBtn {
+    background-color: rgba(255, 255, 255, 14);
+    color: #CBD5E1;
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 10px;
+    font-weight: 600;
+}
+QPushButton#HistBtn:disabled {
+    color: rgba(148, 163, 184, 90);
+    background-color: rgba(255, 255, 255, 6);
+}
+QLineEdit#HintInput {
+    background-color: rgba(12, 18, 22, 185);
+    color: #F8FAFC;
+    border: 1px solid rgba(52, 211, 153, 50);
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+}
+QLineEdit#HintInput:focus {
+    border: 1px solid rgba(52, 211, 153, 160);
+}
+QPushButton#HintSendBtn {
+    background-color: rgba(16, 185, 129, 150);
+    color: #FFFFFF;
+    border: 1px solid rgba(52, 211, 153, 140);
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+}
+QPushButton#HintSendBtn:hover {
+    background-color: rgba(16, 185, 129, 220);
+}
 QSplitter::handle {
     background-color: rgba(255, 255, 255, 18);
     height: 3px;
@@ -133,30 +187,130 @@ QSplitter::handle {
 }
 """
 
+_OPTION_PREFIX_RE = re.compile(r"^(\s*[12]\.\s*(?:\([^)]+\):?)?)(.*)$")
+_SOURCE_TAG_RE = re.compile(r"(\[nguồn:[^\]]+\])", re.IGNORECASE)
+_MAX_SUGGESTION_HISTORY = 10
+
+
+def render_suggestion_html(raw_text: str) -> str:
+    """Format raw Advisor text into scannable HTML with colored semantic tags."""
+    if not raw_text:
+        return ""
+    html_lines: list[str] = []
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        esc = html.escape(stripped)
+
+        if stripped.startswith("[LỖI]"):
+            html_lines.append(f'<div style="color:#FCA5A5; font-weight:600;">{esc}</div>')
+        elif "[KHÔNG CÓ TRONG TÀI LIỆU]" in stripped:
+            html_lines.append(
+                '<div style="margin:2px 0;"><span style="color:#FCA5A5; '
+                'background-color:rgba(239,68,68,0.28); font-weight:700; padding:1px 4px;">'
+                f"{esc}</span></div>"
+            )
+        elif "[KIẾN THỨC CHUNG]" in stripped:
+            html_lines.append(
+                '<div style="margin:2px 0;"><span style="color:#7DD3FC; '
+                'background-color:rgba(56,189,248,0.22); font-weight:700; padding:1px 4px;">'
+                f"{esc}</span></div>"
+            )
+        elif stripped.startswith(("Hỏi:", "Ý:")):
+            html_lines.append(
+                f'<div style="color:#94A3B8; font-size:10pt; font-style:italic; margin-bottom:3px;">'
+                f"{esc}</div>"
+            )
+        else:
+            m = _OPTION_PREFIX_RE.match(stripped)
+            if m:
+                head_esc = html.escape(m.group(1))
+                body_esc = html.escape(m.group(2))
+                body_esc = _SOURCE_TAG_RE.sub(
+                    r'<span style="color:#94A3B8; font-size:9.5pt;">\1</span>',
+                    body_esc,
+                )
+                html_lines.append(
+                    '<div style="margin-top:3px;">'
+                    f'<span style="color:#34D399; font-weight:700;">{head_esc}</span>'
+                    f'<span style="color:#ECFDF5;">{body_esc}</span>'
+                    "</div>"
+                )
+            else:
+                line_html = _SOURCE_TAG_RE.sub(
+                    r'<span style="color:#94A3B8; font-size:9.5pt;">\1</span>',
+                    esc,
+                )
+                html_lines.append(f'<div style="color:#D1FAE5;">{line_html}</div>')
+
+    return "".join(html_lines)
+
+
+class _HintLineEdit(QLineEdit):
+    """Single-line quick-intent input that clears & unfocuses on Escape."""
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.clear()
+            self.clearFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 class OverlayWindow(QWidget):
     """Frameless always-on-top two-panel overlay (Vietnamese subtitles + English suggestions)."""
 
     suggest_requested = Signal()
+    hint_submitted = Signal(str)
     pause_toggled = Signal()
     reload_requested = Signal()
     save_requested = Signal()
     mic_toggled = Signal()
     thinking_toggled = Signal()
     close_requested = Signal()
+    status_changed = Signal(str, str)
 
-    def __init__(self, width: int = 760, height: int = 360) -> None:
+    def __init__(self, width: int = 760, height: int = 385) -> None:
         super().__init__()
         self._drag_offset: QPoint | None = None
         self._stealth_applied = False
-        self._max_translation_lines = 200
+        self._max_translation_lines = 400
+        self._ui_font_family = "Segoe UI" if platform.system() == "Windows" else "Sans Serif"
+        self._current_suggestion_raw: str = ""
+        self._suggestion_history: list[tuple[str, str]] = []
+        self._suggestion_index: int = -1
+
+        # Pre-built text formats for bilingual subtitle rendering (small muted EN + crisp VI)
+        self._en_char_fmt = QTextCharFormat()
+        self._en_char_fmt.setFontFamily(self._ui_font_family)
+        self._en_char_fmt.setFontPointSize(9.5)
+        self._en_char_fmt.setForeground(QColor("#94A3B8"))
+
+        self._vi_char_fmt = QTextCharFormat()
+        self._vi_char_fmt.setFontFamily(self._ui_font_family)
+        self._vi_char_fmt.setFontPointSize(11.0)
+        self._vi_char_fmt.setForeground(QColor("#F8FAFC"))
+
+        self._en_first_block_fmt = QTextBlockFormat()
+        self._en_first_block_fmt.setTopMargin(0.0)
+        self._en_first_block_fmt.setBottomMargin(0.0)
+
+        self._en_block_fmt = QTextBlockFormat()
+        self._en_block_fmt.setTopMargin(6.0)
+        self._en_block_fmt.setBottomMargin(0.0)
+
+        self._vi_block_fmt = QTextBlockFormat()
+        self._vi_block_fmt.setTopMargin(1.0)
+        self._vi_block_fmt.setBottomMargin(0.0)
 
         self.setWindowTitle("Teams Copilot")
+        self.setFont(QFont(self._ui_font_family, 9))
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -195,6 +349,7 @@ class OverlayWindow(QWidget):
 
         self._status_label = QLabel("Đang khởi động...", self._header)
         self._status_label.setObjectName("StatusLabel")
+        self._status_label.setMaximumWidth(210)
         row1.addWidget(self._status_label)
 
         self._docs_badge = QLabel("Docs: 0", self._header)
@@ -274,14 +429,14 @@ class OverlayWindow(QWidget):
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(3)
 
-        top_title = QLabel("PHỤ ĐỀ DỊCH TIẾNG VIỆT (TỰ ĐỘNG)", top_box)
+        top_title = QLabel("PHỤ ĐỀ SONG NGỮ ANH – VIỆT (TỰ ĐỘNG)", top_box)
         top_title.setObjectName("PanelTitle")
         top_layout.addWidget(top_title)
 
         self._translation_view = QTextEdit(top_box)
         self._translation_view.setObjectName("TranslationView")
         self._translation_view.setReadOnly(True)
-        self._translation_view.setFont(QFont("Sans Serif", 11))
+        self._translation_view.setFont(QFont(self._ui_font_family, 11))
         self._translation_view.setPlaceholderText("Đang lắng nghe âm thanh cuộc họp...")
         top_layout.addWidget(self._translation_view)
 
@@ -291,26 +446,78 @@ class OverlayWindow(QWidget):
         self._interim_label.setFixedHeight(18)
         top_layout.addWidget(self._interim_label)
 
-        # Bottom panel: English reply suggestions
+        # Bottom panel: English reply suggestions + history + optional quick-intent hint
         bottom_box = QWidget(splitter)
         bottom_layout = QVBoxLayout(bottom_box)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
         bottom_layout.setSpacing(3)
 
+        bottom_header = QHBoxLayout()
+        bottom_header.setContentsMargins(0, 0, 0, 0)
+        bottom_header.setSpacing(4)
+
         bottom_title = QLabel("GỢI Ý TRẢ LỜI TIẾNG ANH (PHÍM TẮT / NÚT GỢI Ý)", bottom_box)
         bottom_title.setObjectName("PanelTitle")
-        bottom_layout.addWidget(bottom_title)
+        bottom_header.addWidget(bottom_title)
+        bottom_header.addStretch(1)
+
+        self._suggest_meta_label = QLabel("", bottom_box)
+        self._suggest_meta_label.setObjectName("SuggestMetaLabel")
+        bottom_header.addWidget(self._suggest_meta_label)
+
+        self._hist_prev_btn = QPushButton("◀", bottom_box)
+        self._hist_prev_btn.setObjectName("HistBtn")
+        self._hist_prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hist_prev_btn.setToolTip("Xem gợi ý trước đó")
+        self._hist_prev_btn.clicked.connect(self._show_prev_suggestion)
+        self._hist_prev_btn.setEnabled(False)
+        bottom_header.addWidget(self._hist_prev_btn)
+
+        self._hist_count_label = QLabel("", bottom_box)
+        self._hist_count_label.setObjectName("SuggestMetaLabel")
+        bottom_header.addWidget(self._hist_count_label)
+
+        self._hist_next_btn = QPushButton("▶", bottom_box)
+        self._hist_next_btn.setObjectName("HistBtn")
+        self._hist_next_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hist_next_btn.setToolTip("Xem gợi ý mới hơn")
+        self._hist_next_btn.clicked.connect(self._show_next_suggestion)
+        self._hist_next_btn.setEnabled(False)
+        bottom_header.addWidget(self._hist_next_btn)
+
+        bottom_layout.addLayout(bottom_header)
 
         self._suggestion_view = QTextEdit(bottom_box)
         self._suggestion_view.setObjectName("SuggestionView")
         self._suggestion_view.setReadOnly(True)
-        self._suggestion_view.setFont(QFont("Sans Serif", 11))
+        self._suggestion_view.setFont(QFont(self._ui_font_family, 11))
         self._suggestion_view.setPlaceholderText(
             "Bấm phím tắt toàn cục (Ctrl+Alt+Space) hoặc nút 'Gợi ý' để nhận 2 câu trả lời tiếng Anh..."
         )
         bottom_layout.addWidget(self._suggestion_view)
 
-        splitter.setSizes([160, 140])
+        hint_row = QHBoxLayout()
+        hint_row.setContentsMargins(0, 1, 0, 0)
+        hint_row.setSpacing(4)
+
+        self._hint_input = _HintLineEdit(bottom_box)
+        self._hint_input.setObjectName("HintInput")
+        self._hint_input.setPlaceholderText(
+            "Gõ nhanh ý tiếng Việt (tùy chọn, VD: bảo chưa xong vì chờ QA) + Enter..."
+        )
+        self._hint_input.returnPressed.connect(self._emit_hint_submit)
+        hint_row.addWidget(self._hint_input, stretch=1)
+
+        self._hint_send_btn = QPushButton("↵", bottom_box)
+        self._hint_send_btn.setObjectName("HintSendBtn")
+        self._hint_send_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hint_send_btn.setToolTip("Gửi ý định để AI diễn đạt thành tiếng Anh")
+        self._hint_send_btn.clicked.connect(self._emit_hint_submit)
+        hint_row.addWidget(self._hint_send_btn)
+
+        bottom_layout.addLayout(hint_row)
+
+        splitter.setSizes([160, 165])
         root_layout.addWidget(splitter, stretch=1)
 
         # Bottom-right resize grip
@@ -344,8 +551,12 @@ class OverlayWindow(QWidget):
     # --- Public UI update methods ---
 
     def set_status(self, text: str, color: str = "#10B981") -> None:
-        self._status_label.setText(text)
+        metrics = QFontMetrics(self._status_label.font())
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, self._status_label.maximumWidth())
+        self._status_label.setText(elided)
+        self._status_label.setToolTip(text)
         self._status_dot.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self.status_changed.emit(text, color)
 
     def set_paused_ui(self, paused: bool, reason: str | None = None) -> None:
         if paused:
@@ -369,8 +580,15 @@ class OverlayWindow(QWidget):
         self._think_btn.style().unpolish(self._think_btn)
         self._think_btn.style().polish(self._think_btn)
 
-    def set_cost_text(self, text: str, warn_level: str = "normal") -> None:
+    def set_cost_text(
+        self,
+        text: str,
+        warn_level: str = "normal",
+        tooltip: str = "",
+    ) -> None:
         self._cost_badge.setText(text)
+        if tooltip:
+            self._cost_badge.setToolTip(tooltip)
         if warn_level == "hard":
             self._cost_badge.setStyleSheet(
                 "color: #FCA5A5; background-color: rgba(239, 68, 68, 60); "
@@ -384,9 +602,30 @@ class OverlayWindow(QWidget):
         else:
             self._cost_badge.setStyleSheet("")
 
-    def set_docs_count(self, count: int, explicit_cache: bool = False) -> None:
-        suffix = " (Cached)" if explicit_cache else ""
-        self._docs_badge.setText(f"Docs: {count}{suffix}")
+    def set_docs_count(
+        self,
+        count: int,
+        explicit_cache: bool = False,
+        est_tokens: int = 0,
+    ) -> None:
+        tok_part = ""
+        if est_tokens > 0:
+            tok_part = f" ~{est_tokens / 1000.0:.1f}k" if est_tokens >= 1000 else f" ~{est_tokens}t"
+        cache_part = " Cached" if explicit_cache else ""
+        detail = f" ({tok_part.strip()}{cache_part})" if (tok_part or cache_part) else ""
+        self._docs_badge.setText(f"Docs: {count}{detail}")
+
+        if est_tokens > 50_000:
+            self._docs_badge.setStyleSheet(
+                "color: #FDE68A; background-color: rgba(245, 158, 11, 55); "
+                "border-radius: 6px; padding: 2px 6px; font-size: 11px;"
+            )
+            self._docs_badge.setToolTip(
+                f"Cảnh báo: Tài liệu lớn (~{est_tokens:,} tokens). Nên lọc bớt PDF dài trong context/docs/."
+            )
+        else:
+            self._docs_badge.setStyleSheet("")
+            self._docs_badge.setToolTip(f"Đã nạp {count} tài liệu (~{est_tokens:,} tokens ước lượng)")
 
     def show_save_feedback(self, filename: str | None, line_count: int) -> None:
         if filename:
@@ -411,14 +650,32 @@ class OverlayWindow(QWidget):
     def clear_interim_text(self) -> None:
         self._interim_label.setText("")
 
-    def begin_translation_line(self, speaker: str = "THEM") -> None:
+    def begin_translation_line(
+        self,
+        speaker: str = "THEM",
+        source_en: str | None = None,
+    ) -> None:
         prefix = "[ME] " if speaker == "ME" else ""
+        en_clean = " ".join(source_en.split()).strip() if source_en else ""
         cursor = self._translation_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        if not self._translation_view.toPlainText():
-            cursor.insertText(f"• {prefix}")
+        has_content = bool(self._translation_view.toPlainText())
+
+        if en_clean:
+            if not has_content:
+                cursor.setBlockFormat(self._en_first_block_fmt)
+            else:
+                cursor.insertBlock(self._en_block_fmt, self._en_char_fmt)
+            cursor.insertText(f"{prefix}{en_clean}", self._en_char_fmt)
+            cursor.insertBlock(self._vi_block_fmt, self._vi_char_fmt)
+            cursor.insertText(f"• {prefix}", self._vi_char_fmt)
         else:
-            cursor.insertText(f"\n• {prefix}")
+            if not has_content:
+                cursor.setBlockFormat(self._vi_block_fmt)
+            else:
+                cursor.insertBlock(self._vi_block_fmt, self._vi_char_fmt)
+            cursor.insertText(f"• {prefix}", self._vi_char_fmt)
+
         self._trim_translation_history()
         self._translation_view.setTextCursor(cursor)
         self._translation_view.ensureCursorVisible()
@@ -429,15 +686,20 @@ class OverlayWindow(QWidget):
             return
         cursor = self._translation_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(cleaned)
+        cursor.insertText(cleaned, self._vi_char_fmt)
         self._translation_view.setTextCursor(cursor)
         self._translation_view.ensureCursorVisible()
 
-    def append_translation(self, vi_text: str, speaker: str = "THEM") -> None:
+    def append_translation(
+        self,
+        vi_text: str,
+        speaker: str = "THEM",
+        source_en: str | None = None,
+    ) -> None:
         cleaned = vi_text.strip()
         if not cleaned:
             return
-        self.begin_translation_line(speaker=speaker)
+        self.begin_translation_line(speaker=speaker, source_en=source_en)
         self.append_translation_chunk(cleaned)
 
     def _trim_translation_history(self) -> None:
@@ -452,19 +714,78 @@ class OverlayWindow(QWidget):
             )
             cursor.removeSelectedText()
 
-    def begin_suggestion(self) -> None:
+    def consume_hint_text(self) -> str:
+        """Read and clear any quick-intent text currently typed in the hint input."""
+        text = self._hint_input.text().strip()
+        if text:
+            self._hint_input.clear()
+        return text
+
+    def _emit_hint_submit(self) -> None:
+        text = self.consume_hint_text()
+        self._hint_input.clearFocus()
+        self.hint_submitted.emit(text)
+
+    def _update_history_controls(self) -> None:
+        total = len(self._suggestion_history)
+        if total == 0:
+            self._hist_count_label.setText("")
+            self._hist_prev_btn.setEnabled(False)
+            self._hist_next_btn.setEnabled(False)
+            return
+        idx = max(0, min(self._suggestion_index, total - 1))
+        self._suggestion_index = idx
+        self._hist_count_label.setText(f"{idx + 1}/{total}")
+        self._hist_prev_btn.setEnabled(idx > 0)
+        self._hist_next_btn.setEnabled(idx < total - 1)
+
+    def _display_history_entry(self, index: int) -> None:
+        if not (0 <= index < len(self._suggestion_history)):
+            return
+        self._suggestion_index = index
+        raw_text, meta_text = self._suggestion_history[index]
+        self._current_suggestion_raw = raw_text
+        self._suggestion_view.setHtml(render_suggestion_html(raw_text))
+        self._suggest_meta_label.setText(meta_text)
+        self._update_history_controls()
+
+    def _show_prev_suggestion(self) -> None:
+        if self._suggestion_index > 0:
+            self._display_history_entry(self._suggestion_index - 1)
+
+    def _show_next_suggestion(self) -> None:
+        if 0 <= self._suggestion_index < len(self._suggestion_history) - 1:
+            self._display_history_entry(self._suggestion_index + 1)
+
+    def begin_suggestion(self, hint: str = "") -> None:
+        self._current_suggestion_raw = ""
+        self._suggest_meta_label.setText("Đang tạo...")
         self._suggestion_view.setPlainText("")
-        self._suggestion_view.setPlaceholderText("Đang tổng hợp gợi ý từ tài liệu...")
+        if hint:
+            self._suggestion_view.setPlaceholderText(f"Đang diễn đạt ý: \"{hint}\"...")
+        else:
+            self._suggestion_view.setPlaceholderText("Đang tổng hợp gợi ý từ tài liệu...")
 
     def append_suggestion_chunk(self, chunk: str) -> None:
-        cursor = self._suggestion_view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(chunk)
-        self._suggestion_view.setTextCursor(cursor)
-        self._suggestion_view.ensureCursorVisible()
+        self._current_suggestion_raw += chunk
+        self._suggestion_view.setHtml(render_suggestion_html(self._current_suggestion_raw))
+        sb = self._suggestion_view.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def finish_suggestion(self, meta_text: str = "") -> None:
+        cleaned = self._current_suggestion_raw.strip()
+        self._suggest_meta_label.setText(meta_text)
+        if cleaned and not cleaned.startswith("("):
+            self._suggestion_history.append((cleaned, meta_text))
+            if len(self._suggestion_history) > _MAX_SUGGESTION_HISTORY:
+                del self._suggestion_history[: len(self._suggestion_history) - _MAX_SUGGESTION_HISTORY]
+            self._suggestion_index = len(self._suggestion_history) - 1
+            self._update_history_controls()
 
     def set_suggestion_error(self, message: str) -> None:
-        self._suggestion_view.setPlainText(f"[LỖI] {message}")
+        self._current_suggestion_raw = f"[LỖI] {message}"
+        self._suggest_meta_label.setText("Lỗi")
+        self._suggestion_view.setHtml(render_suggestion_html(self._current_suggestion_raw))
 
     def toggle_visibility(self) -> None:
         if self.isVisible():

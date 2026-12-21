@@ -8,6 +8,7 @@ import signal
 import sys
 import time
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 import qasync
 
@@ -15,12 +16,13 @@ from src.audio.base import AudioChunk, BaseAudioCapturer, SpeakerLabel
 from src.audio.factory import create_speaker_capturer
 from src.config import Settings, load_settings
 from src.core.llm_engine import DualLLMEngine
-from src.core.stt_deepgram import DeepgramSTTClient
+from src.core.stt_factory import FailoverSTTClient, STTProviderName
 from src.core.transcript_buffer import TranscriptBuffer
 from src.core.transcript_recorder import TranscriptRecorder
 from src.core.trigger_server import TriggerServer
 from src.core.usage_tracker import UsageTracker
 from src.ui.overlay import OverlayWindow
+from src.ui.tray import CopilotSystemTray
 from src.ui.windows_hotkeys import WindowsHotkeyManager
 
 logger = logging.getLogger("teams_copilot")
@@ -29,9 +31,15 @@ logger = logging.getLogger("teams_copilot")
 class TeamsCopilotApp:
     """Coordinates UI, Audio capture (THEM + live-toggleable ME), STT, Dual LLM, UsageTracker & Triggers."""
 
-    def __init__(self, settings: Settings, overlay: OverlayWindow) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        overlay: OverlayWindow,
+        tray: CopilotSystemTray | None = None,
+    ) -> None:
         self._settings = settings
         self._overlay = overlay
+        self._tray = tray
         self._transcript_buffer = TranscriptBuffer(window_sec=settings.llm.transcript_window_sec)
         self._recorder = TranscriptRecorder(output_dir=settings.transcript_dir)
         self._usage = UsageTracker(
@@ -43,7 +51,7 @@ class TeamsCopilotApp:
 
         self._capturers: dict[SpeakerLabel, BaseAudioCapturer] = {}
         self._audio_queues: dict[SpeakerLabel, asyncio.Queue[AudioChunk]] = {}
-        self._stt_clients: dict[SpeakerLabel, DeepgramSTTClient] = {}
+        self._stt_clients: dict[SpeakerLabel, FailoverSTTClient] = {}
 
         self._paused = False
         self._mic_enabled = False
@@ -51,6 +59,8 @@ class TeamsCopilotApp:
         self._budget_override_active = False
         self._translation_budget_blocked = False
         self._last_suggest_ts = 0.0
+        self._active_suggest_task: asyncio.Task | None = None
+        self._suggest_seq: int = 0
 
         self._trigger_server: TriggerServer | None = None
         self._win_hotkeys: WindowsHotkeyManager | None = None
@@ -76,7 +86,7 @@ class TeamsCopilotApp:
             capturer.pause()
         await capturer.start(queue)
 
-        stt_client = DeepgramSTTClient(
+        stt_client = FailoverSTTClient(
             settings=self._settings,
             glossary_terms=ctx.glossary_terms,
             speaker=speaker,
@@ -101,25 +111,42 @@ class TeamsCopilotApp:
         self._audio_queues.pop(speaker, None)
 
     async def start(self) -> None:
+        if self._tray is not None:
+            self._overlay.status_changed.connect(self._tray.set_status)
         self._overlay.set_status("Đang nạp tài liệu...", color="#F59E0B")
-        await self._llm.initialize()
+        await self._llm.initialize(background_orphan_cleanup=True)
         ctx = self._llm.context_loader.context
-        self._overlay.set_docs_count(ctx.doc_count, explicit_cache=ctx.explicit_cache_used)
+        self._overlay.set_docs_count(
+            ctx.doc_count,
+            explicit_cache=ctx.explicit_cache_used,
+            est_tokens=ctx.est_tokens,
+        )
         self._overlay.set_thinking_ui(self._llm.advisor_thinking_level)
         self._overlay.set_mic_ui(False)
         self._refresh_budget_ui()
 
-        # Wire UI button signals
-        self._overlay.suggest_requested.connect(lambda: self._spawn(self.try_trigger_suggestion()))
+        # Wire UI button signals (try_trigger_suggestion is sync & spawns its own managed task)
+        self._overlay.suggest_requested.connect(self.try_trigger_suggestion)
+        self._overlay.hint_submitted.connect(
+            lambda hint: self.try_trigger_suggestion(user_hint=hint, bypass_debounce=bool(hint))
+        )
         self._overlay.pause_toggled.connect(self.toggle_pause)
         self._overlay.reload_requested.connect(lambda: self._spawn(self.reload_context()))
         self._overlay.save_requested.connect(self.save_transcript)
         self._overlay.mic_toggled.connect(lambda: self._spawn(self.toggle_mic()))
         self._overlay.thinking_toggled.connect(self.toggle_thinking)
 
+        if self._tray is not None:
+            self._tray.toggle_visibility_requested.connect(self._overlay.toggle_visibility)
+            self._tray.suggest_requested.connect(self.try_trigger_suggestion)
+            self._tray.pause_toggled.connect(self.toggle_pause)
+            self._tray.mic_toggled.connect(lambda: self._spawn(self.toggle_mic()))
+            self._tray.save_requested.connect(self.save_transcript)
+            self._tray.reload_requested.connect(lambda: self._spawn(self.reload_context()))
+
         # Register native Windows global hotkeys (automatic no-op on Linux/macOS)
         self._win_hotkeys = WindowsHotkeyManager(
-            on_suggest=lambda: self._spawn(self.try_trigger_suggestion()),
+            on_suggest=self.try_trigger_suggestion,
             on_toggle_hide=self._overlay.toggle_visibility,
             on_toggle_pause=self.toggle_pause,
             on_save=self.save_transcript,
@@ -151,10 +178,16 @@ class TeamsCopilotApp:
         )
         logger.info("Teams Copilot started successfully")
 
-    def _handle_audio_bytes(self, num_bytes: int, speaker: SpeakerLabel) -> None:
-        self._usage.add_deepgram_bytes(
+    def _handle_audio_bytes(
+        self,
+        num_bytes: int,
+        speaker: SpeakerLabel,
+        provider: STTProviderName = "deepgram",
+    ) -> None:
+        self._usage.add_stt_bytes(
             num_bytes=num_bytes,
             speaker=speaker,
+            provider=provider,
             use_keyterms=self._settings.stt.use_keyterms,
         )
 
@@ -166,8 +199,11 @@ class TeamsCopilotApp:
     def _handle_stt_status(self, status: str) -> None:
         if self._paused:
             return
+        if "Lỗi" in status:
+            self._overlay.set_status(status, color="#EF4444")
+            return
         st = self._usage.get_budget_status()
-        if st.deepgram_soft_hit or st.gemini_soft_hit:
+        if st.deepgram_soft_hit or st.assemblyai_soft_hit or st.gemini_soft_hit:
             self._overlay.set_status(status, color="#F59E0B")
         else:
             color = "#10B981" if "Đang nghe" in status else "#F59E0B"
@@ -188,7 +224,7 @@ class TeamsCopilotApp:
 
         def _on_vi_start() -> None:
             self._overlay.clear_interim_text()
-            self._overlay.begin_translation_line(speaker=speaker)
+            self._overlay.begin_translation_line(speaker=speaker, source_en=text)
 
         try:
             await self._llm.translate_utterance(
@@ -200,30 +236,99 @@ class TeamsCopilotApp:
         except Exception as exc:
             logger.warning("Translation failed: %s", exc)
 
-    def try_trigger_suggestion(self) -> bool:
-        """Single-source-of-truth debounce for UI button, hotkey, and HTTP POST /suggest (A4)."""
+    def try_trigger_suggestion(
+        self,
+        user_hint: str = "",
+        bypass_debounce: bool = False,
+    ) -> bool:
+        """Single-source-of-truth debounce & stale-task cancellation for Suggest (A4)."""
+        effective_hint = user_hint.strip() or self._overlay.consume_hint_text()
         now = time.monotonic()
         if (
-            self._last_suggest_ts > 0.0
+            not bypass_debounce
+            and not effective_hint
+            and self._last_suggest_ts > 0.0
             and (now - self._last_suggest_ts) < self._settings.app.suggest_debounce_sec
         ):
             return False
         self._last_suggest_ts = now
-        self._spawn(self._run_suggestion())
+
+        # Cancel any stale in-flight suggestion so chunks never interleave in UI
+        self._suggest_seq += 1
+        my_seq = self._suggest_seq
+        prev_task = self._active_suggest_task
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
+
+        task = self._spawn(
+            self._run_suggestion(my_seq=my_seq, user_hint=effective_hint, prev_task=prev_task)
+        )
+        self._active_suggest_task = task
         return True
 
-    async def _run_suggestion(self) -> None:
-        self._overlay.begin_suggestion()
+    async def _run_suggestion(
+        self,
+        my_seq: int,
+        user_hint: str = "",
+        prev_task: asyncio.Task | None = None,
+    ) -> None:
+        if prev_task is not None and not prev_task.done():
+            try:
+                await prev_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        if my_seq != self._suggest_seq:
+            return
+
+        them_stt = self._stt_clients.get("THEM")
+        pending_them = "" if (self._paused or them_stt is None) else them_stt.pending_text
+
+        self._overlay.begin_suggestion(hint=user_hint)
+        meta_holder: dict = {}
+
+        def _on_chunk(chunk: str) -> None:
+            if my_seq == self._suggest_seq:
+                self._overlay.append_suggestion_chunk(chunk)
+
+        def _on_meta(meta: dict) -> None:
+            meta_holder.update(meta)
+
         try:
             await self._llm.generate_suggestions(
-                on_chunk=self._overlay.append_suggestion_chunk,
+                on_chunk=_on_chunk,
+                pending_utterance=pending_them,
+                user_hint=user_hint,
+                on_meta=_on_meta,
             )
+            if my_seq != self._suggest_seq:
+                return
+
+            meta_text = ""
+            if meta_holder:
+                sec = float(meta_holder.get("total_ms", 0.0)) / 1000.0
+                lvl = "Low" if meta_holder.get("level") == "low" else "Fast"
+                parts = [f"{sec:.1f}s", lvl]
+                if meta_holder.get("explicit_cache"):
+                    parts.append("Cached")
+                if meta_holder.get("reloaded"):
+                    parts.append("Reloaded")
+                meta_text = " • ".join(parts)
+
+            self._overlay.finish_suggestion(meta_text=meta_text)
             ctx = self._llm.context_loader.context
-            self._overlay.set_docs_count(ctx.doc_count, explicit_cache=ctx.explicit_cache_used)
+            self._overlay.set_docs_count(
+                ctx.doc_count,
+                explicit_cache=ctx.explicit_cache_used,
+                est_tokens=ctx.est_tokens,
+            )
             self._refresh_budget_ui()
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            logger.error("Suggestion failed: %s", exc)
-            self._overlay.set_suggestion_error(str(exc))
+            if my_seq == self._suggest_seq:
+                logger.error("Suggestion failed: %s", exc)
+                self._overlay.set_suggestion_error(str(exc))
 
     async def toggle_mic(self) -> None:
         """Dynamically enable/disable local microphone capture (channel ME) from the UI header."""
@@ -232,12 +337,16 @@ class TeamsCopilotApp:
                 await self._stop_speaker_pipeline("ME")
                 self._mic_enabled = False
                 self._overlay.set_mic_ui(False)
+                if self._tray is not None:
+                    self._tray.set_mic(False)
                 logger.info("Microphone capture (ME) disabled")
             else:
                 try:
                     await self._start_speaker_pipeline("ME")
                     self._mic_enabled = True
                     self._overlay.set_mic_ui(True)
+                    if self._tray is not None:
+                        self._tray.set_mic(True)
                     logger.info("Microphone capture (ME) enabled")
                 except Exception as exc:
                     logger.error("Failed enabling microphone capture: %s", exc)
@@ -265,14 +374,22 @@ class TeamsCopilotApp:
                 capturer.resume()
         if self._paused:
             self._overlay.clear_interim_text()
+            for stt in self._stt_clients.values():
+                stt.clear_pending_text()
         self._overlay.set_paused_ui(self._paused, reason=auto_reason)
+        if self._tray is not None:
+            self._tray.set_paused(self._paused)
 
     async def reload_context(self) -> None:
         self._overlay.set_status("Đang nạp lại tài liệu...", color="#38BDF8")
         try:
             count = await self._llm.reload_context()
             ctx = self._llm.context_loader.context
-            self._overlay.set_docs_count(count, explicit_cache=ctx.explicit_cache_used)
+            self._overlay.set_docs_count(
+                count,
+                explicit_cache=ctx.explicit_cache_used,
+                est_tokens=ctx.est_tokens,
+            )
             self._overlay.set_paused_ui(self._paused)
         except Exception as exc:
             logger.error("Reload context failed: %s", exc)
@@ -291,24 +408,35 @@ class TeamsCopilotApp:
 
     def _refresh_budget_ui(self) -> None:
         st = self._usage.get_budget_status()
-        cost_text = self._usage.format_header_cost()
+        them_stt = self._stt_clients.get("THEM")
+        active_provider = them_stt.active_provider if them_stt is not None else None
+        cost_text = self._usage.format_header_cost(active_provider=active_provider)
+        cost_tip = self._usage.format_cost_tooltip()
 
         if st.gemini_hard_hit:
             self._translation_budget_blocked = True
-            self._overlay.set_cost_text(f"{cost_text} (Dịch tắt: chạm trần)", warn_level="hard")
-        elif st.deepgram_hard_hit or st.session_limit_hit:
-            self._overlay.set_cost_text(cost_text, warn_level="hard")
-        elif st.deepgram_soft_hit or st.gemini_soft_hit:
-            self._overlay.set_cost_text(cost_text, warn_level="soft")
+            self._overlay.set_cost_text(
+                f"{cost_text} (Dịch tắt: chạm trần)",
+                warn_level="hard",
+                tooltip=cost_tip,
+            )
+        elif st.deepgram_hard_hit or st.assemblyai_hard_hit or st.session_limit_hit:
+            self._overlay.set_cost_text(cost_text, warn_level="hard", tooltip=cost_tip)
+        elif st.deepgram_soft_hit or st.assemblyai_soft_hit or st.gemini_soft_hit:
+            self._overlay.set_cost_text(cost_text, warn_level="soft", tooltip=cost_tip)
             if not self._paused:
                 self._overlay.set_status(f"Cảnh báo ngân sách (${st.today_total_usd:.2f})", color="#F59E0B")
         else:
-            self._overlay.set_cost_text(cost_text, warn_level="normal")
+            self._overlay.set_cost_text(cost_text, warn_level="normal", tooltip=cost_tip)
 
-        # B3: Auto-pause on Deepgram daily hard cap or max_session_minutes unless manually resumed
+        # B3: Auto-pause on active STT provider daily hard cap or max_session_minutes unless manually resumed
         if not self._paused and not self._budget_override_active:
-            if st.deepgram_hard_hit:
+            if st.deepgram_hard_hit and active_provider != "assemblyai":
                 reason = f"Tạm dừng: chạm trần Deepgram (${st.deepgram_today_usd:.2f})"
+                logger.warning(reason)
+                self.toggle_pause(auto_reason=reason)
+            elif st.assemblyai_hard_hit and active_provider == "assemblyai":
+                reason = f"Tạm dừng: chạm trần AssemblyAI (${st.assemblyai_today_usd:.2f})"
                 logger.warning(reason)
                 self.toggle_pause(auto_reason=reason)
             elif st.session_limit_hit:
@@ -382,18 +510,42 @@ def main() -> int:
     overlay.place_top_center()
     overlay.show()
 
-    copilot = TeamsCopilotApp(settings, overlay)
+    tray = CopilotSystemTray(parent=qt_app)
+    copilot = TeamsCopilotApp(settings, overlay, tray=tray)
     stop_event = asyncio.Event()
 
     def request_quit() -> None:
-        stop_event.set()
+        if not stop_event.is_set():
+            stop_event.set()
 
     overlay.close_requested.connect(request_quit)
+    tray.quit_requested.connect(request_quit)
+
+    # POSIX signal handlers vs Windows fallback (SIGINT/SIGBREAK + lightweight Qt wakeup timer)
+    win_signal_timer: QTimer | None = None
+    posix_signals_installed = False
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, request_quit)
+            posix_signals_installed = True
         except NotImplementedError:
             pass
+
+    if not posix_signals_installed:
+        def _win_sig_handler(_signum, _frame) -> None:
+            try:
+                loop.call_soon_threadsafe(request_quit)
+            except RuntimeError:
+                pass
+
+        signal.signal(signal.SIGINT, _win_sig_handler)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _win_sig_handler)
+        # Keep Python interpreter waking up briefly so Ctrl+C fires inside Qt's C++ event loop
+        win_signal_timer = QTimer()
+        win_signal_timer.setInterval(250)
+        win_signal_timer.timeout.connect(lambda: None)
+        win_signal_timer.start()
 
     async def runner() -> None:
         try:
@@ -405,7 +557,10 @@ def main() -> int:
             overlay.set_suggestion_error(str(exc))
             await stop_event.wait()
         finally:
+            if win_signal_timer is not None:
+                win_signal_timer.stop()
             await copilot.shutdown()
+            tray.cleanup()
             overlay.close()
             qt_app.quit()
 

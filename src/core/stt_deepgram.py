@@ -21,6 +21,7 @@ UtteranceCallback = Callable[[str, SpeakerLabel], Awaitable[None] | None]
 InterimCallback = Callable[[str, SpeakerLabel], Awaitable[None] | None]
 StatusCallback = Callable[[str], Awaitable[None] | None]
 AudioBytesCallback = Callable[[int, SpeakerLabel], None]
+AuthErrorCallback = Callable[[int], Awaitable[None] | None]
 
 # Sentence/clause segmentation thresholds
 MAX_BUFFERED_WORDS_BEFORE_FLUSH = 22
@@ -118,6 +119,7 @@ class DeepgramSTTClient:
         on_interim: InterimCallback | None = None,
         on_status: StatusCallback | None = None,
         on_audio_bytes: AudioBytesCallback | None = None,
+        on_auth_error: AuthErrorCallback | None = None,
     ) -> None:
         self._settings = settings
         self._glossary_terms = glossary_terms or []
@@ -126,11 +128,14 @@ class DeepgramSTTClient:
         self._on_interim = on_interim
         self._on_status = on_status
         self._on_audio_bytes = on_audio_bytes
+        self._on_auth_error = on_auth_error
 
         self._bytes_sent: int = 0
         self._running = False
         self._main_task: asyncio.Task[None] | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._pending_tail: str = ""
+        self._latest_interim: str = ""
 
     @property
     def bytes_sent(self) -> int:
@@ -139,6 +144,15 @@ class DeepgramSTTClient:
     @property
     def audio_seconds_sent(self) -> float:
         return self._bytes_sent / 32000.0
+
+    @property
+    def pending_text(self) -> str:
+        """Latest un-finalized live speech (interim or carried-over tail not yet in TranscriptBuffer)."""
+        return (self._latest_interim or self._pending_tail).strip()
+
+    def clear_pending_text(self) -> None:
+        self._pending_tail = ""
+        self._latest_interim = ""
 
     def _build_ws_url(self) -> str:
         stt = self._settings.stt
@@ -228,6 +242,32 @@ class DeepgramSTTClient:
                                 raise exc
                 except asyncio.CancelledError:
                     raise
+                except aiohttp.WSServerHandshakeError as exc:
+                    if not self._running:
+                        break
+                    if exc.status in (401, 402, 403):
+                        logger.error(
+                            "Deepgram [%s] authentication/billing failed (HTTP %d). "
+                            "Kiểm tra lại DEEPGRAM_API_KEY trong file .env.",
+                            self._speaker,
+                            exc.status,
+                        )
+                        if self._on_auth_error is not None:
+                            await _invoke_callback(self._on_auth_error, exc.status)
+                        else:
+                            await _invoke_callback(
+                                self._on_status, f"Lỗi Deepgram Key ({exc.status})"
+                            )
+                        break
+                    logger.warning(
+                        "Deepgram [%s] handshake failed (HTTP %d). Reconnecting in %.1fs...",
+                        self._speaker,
+                        exc.status,
+                        backoff,
+                    )
+                    await _invoke_callback(self._on_status, f"Đang nối lại ({backoff:.0f}s)...")
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2.0, 15.0)
                 except Exception as exc:
                     if not self._running:
                         break
@@ -249,12 +289,16 @@ class DeepgramSTTClient:
         audio_queue: asyncio.Queue[AudioChunk],
     ) -> None:
         keepalive_sec = self._settings.stt.keepalive_sec
+        # Match silence hangover (0.6s) when waiting for idle Finalize — cuts ~400ms on Windows WASAPI
+        # loopback where OS stops firing callbacks completely during system silence.
+        idle_finalize_sec = max(0.2, min(1.0, self._settings.audio.silence_hangover_sec))
         last_tx_ts = time.monotonic()
         was_speech = False
 
         while self._running and not ws.closed:
+            wait_timeout = idle_finalize_sec if was_speech else 1.0
             try:
-                chunk = await asyncio.wait_for(audio_queue.get(), timeout=1.0)
+                chunk = await asyncio.wait_for(audio_queue.get(), timeout=wait_timeout)
             except asyncio.TimeoutError:
                 now = time.monotonic()
                 if was_speech:
@@ -298,6 +342,8 @@ class DeepgramSTTClient:
 
         async def flush_all() -> None:
             cancel_stale_timer()
+            self._latest_interim = ""
+            self._pending_tail = ""
             if not final_parts:
                 return
             utterance = " ".join(final_parts).strip()
@@ -344,6 +390,8 @@ class DeepgramSTTClient:
                                     from_finalize=from_finalize,
                                 )
                                 final_parts[:] = remaining
+                                self._pending_tail = " ".join(final_parts).strip()
+                                self._latest_interim = ""
                                 if ready:
                                     cancel_stale_timer()
                                     await _invoke_callback(self._on_utterance, ready, self._speaker)
@@ -358,6 +406,7 @@ class DeepgramSTTClient:
                                     if final_parts
                                     else transcript
                                 )
+                                self._latest_interim = preview
                                 await _invoke_callback(self._on_interim, preview, self._speaker)
                         elif from_finalize and final_parts:
                             await flush_all()
@@ -366,6 +415,8 @@ class DeepgramSTTClient:
                                 final_parts, speech_final=True, from_finalize=False
                             )
                             final_parts[:] = remaining
+                            self._pending_tail = " ".join(final_parts).strip()
+                            self._latest_interim = ""
                             if ready:
                                 cancel_stale_timer()
                                 await _invoke_callback(self._on_utterance, ready, self._speaker)

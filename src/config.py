@@ -42,8 +42,11 @@ class AudioConfig(BaseModel):
 
 
 class STTConfig(BaseModel):
-    provider: Literal["deepgram"] = "deepgram"
+    provider: Literal["deepgram", "assemblyai", "auto"] = "deepgram"
+    fallback_provider: Literal["none", "assemblyai", "deepgram"] = "assemblyai"
     model: str = "nova-3"
+    assemblyai_model: str = ""
+    assemblyai_endpoint: str = "wss://streaming.assemblyai.com/v3/ws"
     language: str = "en"
     use_keyterms: bool = True
     endpointing_ms: int = Field(default=200, ge=100, le=5000)
@@ -69,6 +72,8 @@ class TranscriptConfig(BaseModel):
 class BudgetConfig(BaseModel):
     deepgram_daily_soft_usd: float = Field(default=1.50, ge=0.0)
     deepgram_daily_hard_usd: float = Field(default=2.00, ge=0.0)
+    assemblyai_daily_soft_usd: float = Field(default=1.50, ge=0.0)
+    assemblyai_daily_hard_usd: float = Field(default=2.00, ge=0.0)
     gemini_monthly_soft_usd: float = Field(default=2.50, ge=0.0)
     gemini_monthly_hard_usd: float = Field(default=3.00, ge=0.0)
     max_session_minutes: float = Field(default=120.0, ge=1.0)
@@ -77,6 +82,7 @@ class BudgetConfig(BaseModel):
 class PricingConfig(BaseModel):
     deepgram_per_min: float = Field(default=0.0077, ge=0.0)
     deepgram_keyterm_per_min: float = Field(default=0.0013, ge=0.0)
+    assemblyai_per_min: float = Field(default=0.0025, ge=0.0)  # $0.15/hr Universal-Streaming
     gemini_input_per_m: float = Field(default=0.30, ge=0.0)
     gemini_output_per_m: float = Field(default=2.50, ge=0.0)
     gemini_cache_read_per_m: float = Field(default=0.03, ge=0.0)
@@ -91,6 +97,7 @@ class EnvSecrets(BaseSettings):
     )
 
     deepgram_api_key: str = ""
+    assemblyai_api_key: str = ""
     gemini_api_key: str = ""
 
 
@@ -103,6 +110,7 @@ class Settings(BaseModel):
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     pricing: PricingConfig = Field(default_factory=PricingConfig)
     deepgram_api_key: str = ""
+    assemblyai_api_key: str = ""
     gemini_api_key: str = ""
     project_root: Path = PROJECT_ROOT
 
@@ -135,6 +143,7 @@ def load_settings(config_path: Path | str | None = None) -> Settings:
     return Settings(
         **raw_yaml,
         deepgram_api_key=secrets.deepgram_api_key.strip(),
+        assemblyai_api_key=secrets.assemblyai_api_key.strip(),
         gemini_api_key=secrets.gemini_api_key.strip(),
         project_root=PROJECT_ROOT,
     )
