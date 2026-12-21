@@ -1,0 +1,114 @@
+"""Configuration loader combining config.yaml and .env secrets."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+class AppConfig(BaseModel):
+    http_host: str = "127.0.0.1"
+    http_port: int = Field(default=8765, ge=1024, le=65535)
+    suggest_debounce_sec: float = Field(default=2.5, ge=0.0)
+
+
+class AudioConfig(BaseModel):
+    sample_rate: int = Field(default=16000, ge=8000, le=48000)
+    channels: int = Field(default=1, ge=1, le=2)
+    chunk_ms: int = Field(default=80, ge=20, le=200)
+    queue_maxsize: int = Field(default=50, ge=5, le=500)
+    silence_rms_threshold: float = Field(default=120.0, ge=0.0)
+    silence_hangover_sec: float = Field(default=1.5, ge=0.0)
+    capture_mic: bool = False
+    linux_monitor_device: str = "@DEFAULT_MONITOR@"
+    linux_mic_device: str = "@DEFAULT_SOURCE@"
+    macos_device_keyword: str = "BlackHole 2ch"
+
+    @property
+    def chunk_samples(self) -> int:
+        return int(self.sample_rate * self.chunk_ms / 1000)
+
+    @property
+    def chunk_bytes(self) -> int:
+        # 16-bit signed PCM = 2 bytes per sample per channel
+        return self.chunk_samples * self.channels * 2
+
+
+class STTConfig(BaseModel):
+    provider: Literal["deepgram"] = "deepgram"
+    model: str = "nova-3"
+    language: str = "en"
+    endpointing_ms: int = Field(default=300, ge=100, le=5000)
+    utterance_end_ms: int = Field(default=1000, ge=500, le=5000)
+    keepalive_sec: float = Field(default=5.0, ge=1.0, le=15.0)
+
+
+class LLMConfig(BaseModel):
+    translator_model: str = "gemini-3.5-flash-lite"
+    advisor_model: str = "gemini-3.5-flash-lite"
+    transcript_window_sec: int = Field(default=90, ge=15, le=600)
+    cache_ttl_sec: int = Field(default=7200, ge=300, le=86400)
+    cache_min_chars: int = Field(default=8500, ge=1000)
+    context_dir: str = "context"
+
+
+class TranscriptConfig(BaseModel):
+    output_dir: str = "transcripts"
+    auto_save_on_exit: bool = True
+
+
+class EnvSecrets(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(PROJECT_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    deepgram_api_key: str = ""
+    gemini_api_key: str = ""
+
+
+class Settings(BaseModel):
+    app: AppConfig = Field(default_factory=AppConfig)
+    audio: AudioConfig = Field(default_factory=AudioConfig)
+    stt: STTConfig = Field(default_factory=STTConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    transcript: TranscriptConfig = Field(default_factory=TranscriptConfig)
+    deepgram_api_key: str = ""
+    gemini_api_key: str = ""
+    project_root: Path = PROJECT_ROOT
+
+    @property
+    def context_path(self) -> Path:
+        path = Path(self.llm.context_dir)
+        return path if path.is_absolute() else (self.project_root / path)
+
+    @property
+    def transcript_dir(self) -> Path:
+        path = Path(self.transcript.output_dir)
+        return path if path.is_absolute() else (self.project_root / path)
+
+
+def load_settings(config_path: Path | str | None = None) -> Settings:
+    """Load YAML configuration merged with secrets from .env / environment variables."""
+    yaml_path = Path(config_path) if config_path else (PROJECT_ROOT / "config.yaml")
+    raw_yaml: dict = {}
+    if yaml_path.exists():
+        with yaml_path.open("r", encoding="utf-8") as fh:
+            loaded = yaml.safe_load(fh)
+            if isinstance(loaded, dict):
+                raw_yaml = loaded
+
+    secrets = EnvSecrets()
+    return Settings(
+        **raw_yaml,
+        deepgram_api_key=secrets.deepgram_api_key.strip(),
+        gemini_api_key=secrets.gemini_api_key.strip(),
+        project_root=PROJECT_ROOT,
+    )

@@ -1,0 +1,108 @@
+# Teams Copilot
+
+Trợ lý họp kỹ thuật thời gian thực siêu nhẹ cho **Microsoft Teams (Web & Desktop), Google Meet, Zoom, Slack Huddle...** — chạy mượt trên **Ubuntu & macOS không cần GPU**.
+
+- **STT:** Deepgram Nova-3 Streaming (WebSocket, tận dụng $200 free credit cho tài khoản mới)
+- **Dịch phụ đề & Gợi ý trả lời từ tài liệu dự án:** `gemini-3.5-flash-lite` (Hybrid Mode: ưu tiên `today_update.md`, chống bịa số liệu nội bộ, hỗ trợ kiến thức kỹ thuật chung)
+- **Overlay UI:** PySide6 + `qasync` (Always-on-top, 2 khung kéo giãn, nút **Save** snapshot hội thoại tiếng Anh + tự động lưu khi thoát, tự ẩn khi share màn hình trên macOS)
+
+---
+
+## 1. Chuẩn bị 2 API Key (Miễn phí để bắt đầu)
+
+1. **`DEEPGRAM_API_KEY`:** Đăng ký tại [console.deepgram.com](https://console.deepgram.com) (tặng sẵn $200 free credit, không cần thẻ tín dụng) → tạo API Key.
+2. **`GEMINI_API_KEY`:** Tạo tại [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+
+---
+
+## 2. Cài đặt trên Ubuntu (PipeWire / GNOME)
+
+```bash
+# 1. Cài gói hệ thống
+sudo apt update && sudo apt install -y python3-venv pulseaudio-utils libxcb-cursor0
+
+# 2. Clone repo & cài thư viện Python
+git clone <YOUR_GITHUB_REPO_URL> teams-copilot
+cd teams-copilot
+python3 -m venv .venv
+.venv/bin/pip install -e .
+
+# 3. Tạo file cấu hình cá nhân
+cp .env.example .env
+cp context/today_update.example.md context/today_update.md
+```
+
+Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`.
+
+### Cài phím tắt toàn cục tự động (GNOME — 1 lệnh duy nhất)
+```bash
+.venv/bin/python scripts/setup_ubuntu_shortcuts.py
+```
+Phím tắt được tạo:
+- **`Ctrl + Alt + Space`** → Gợi ý 2 câu trả lời tiếng Anh (`POST /suggest`)
+- **`Ctrl + Alt + H`** → Ẩn / Hiện nhanh Overlay (`POST /toggle-hide`)
+- **`Ctrl + Alt + P`** → Tạm dừng / Tiếp tục nghe (`POST /toggle-pause`)
+
+*(Gỡ phím tắt: `.venv/bin/python scripts/setup_ubuntu_shortcuts.py --remove`)*
+
+### Chạy ứng dụng trên Ubuntu
+```bash
+QT_QPA_PLATFORM=xcb .venv/bin/python -m src.main
+```
+> **Lưu ý khi share màn hình trên Ubuntu:** Chọn **Share Window/Tab** của ứng dụng cần trình bày (tránh share *Entire Screen*) hoặc bấm **`Ctrl + Alt + H`** để ẩn Overlay trước khi share.
+
+---
+
+## 3. Cài đặt trên macOS (Intel & Apple Silicon)
+
+```bash
+# 1. Cài Virtual Audio Driver (BlackHole 2ch)
+brew install blackhole-2ch
+
+# 2. Clone repo & cài thư viện Python (tự cài thêm sounddevice, scipy, pyobjc trên macOS)
+git clone <YOUR_GITHUB_REPO_URL> teams-copilot
+cd teams-copilot
+python3 -m venv .venv
+.venv/bin/pip install -e .
+
+# 3. Tạo file cấu hình cá nhân
+cp .env.example .env
+cp context/today_update.example.md context/today_update.md
+```
+
+Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`.
+
+### Cấu hình âm thanh macOS (làm 1 lần)
+1. Mở **Audio MIDI Setup** → bấm **`+`** (góc dưới trái) → chọn **Create Multi-Output Device**.
+2. Tích chọn **Tai nghe/Loa của bạn** và **BlackHole 2ch** (bật **Drift Correction** cho BlackHole 2ch).
+3. Chọn **Multi-Output Device** làm thiết bị **Speaker** trong Microsoft Teams (hoặc Output mặc định của macOS nếu dùng cho Google Meet / Zoom / nhiều app cùng lúc).
+4. **Cấp quyền Microphone cho Terminal / iTerm:** *System Settings → Privacy & Security → Microphone* → bật cho Terminal (macOS yêu cầu quyền này để Python đọc được kênh input ảo từ BlackHole 2ch).
+
+### Gán phím tắt toàn cục trên macOS
+Tạo phím tắt trong **Raycast** hoặc **macOS Shortcuts** (Run Shell Script):
+- **Gợi ý trả lời:** `curl -s -X POST --max-time 2 http://127.0.0.1:8765/suggest`
+- **Ẩn/Hiện Overlay:** `curl -s -X POST --max-time 2 http://127.0.0.1:8765/toggle-hide`
+- **Tạm dừng nghe:** `curl -s -X POST --max-time 2 http://127.0.0.1:8765/toggle-pause`
+
+### Chạy ứng dụng trên macOS
+```bash
+.venv/bin/python -m src.main
+```
+*(Trên macOS, cửa sổ Overlay tự bật `NSWindowSharingNone` nên hoàn toàn vô hình khi share màn hình trên Teams/Meet/Zoom).*
+
+---
+
+## 4. Sử dụng hàng ngày
+
+1. **Trước buổi họp:**
+   - Bỏ tài liệu nền dự án (`.md`, `.txt`, `.pdf`) vào `context/docs/`.
+   - Ghi nhanh tiến độ/blocker mới nhất vào `context/today_update.md` *(luôn được ưu tiên cao nhất nếu có mâu thuẫn với tài liệu cũ)*.
+   - Ghi thuật ngữ chuyên ngành/tên riêng vào `context/glossary.txt` (mỗi dòng 1 từ/cụm).
+2. **Trong buổi họp:**
+   - Phụ đề tiếng Việt chạy tự động ở khung trên.
+   - Bấm **`Ctrl + Alt + Space`** (hoặc nút **`Gợi ý`**) để nhận 2 câu trả lời tiếng Anh ở khung dưới.
+   - Bấm nút **`Save`** bất kỳ lúc nào để lưu snapshot toàn bộ hội thoại tiếng Anh tính đến hiện tại vào `transcripts/meeting_YYYY-MM-DD_HH-MM-SS.md` (**không mất state hiện tại**).
+   - Khi đóng app, nếu có câu mới chưa lưu, app sẽ **tự động lưu** để tránh quên.
+3. **Tùy chọn nâng cao (`config.yaml`):**
+   - Đổi `audio.capture_mic: true` nếu muốn thu thêm giọng micro của chính bạn (`[ME]`) cho ngữ cảnh hội thoại 2 chiều.
+   - Đổi `llm.transcript_window_sec` (mặc định `90` giây) để điều chỉnh độ dài hội thoại gửi kèm khi bấm gợi ý.

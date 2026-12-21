@@ -1,0 +1,1 @@
+"""Teams Copilot application package."""

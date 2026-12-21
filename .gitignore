@@ -1,0 +1,29 @@
+# Secrets & Local Env
+.env
+
+# Real meeting/project context & saved transcripts (keep templates/examples only)
+context/today_update.md
+context/docs/*
+!context/docs/.gitkeep
+transcripts/
+t_i_li_u_c_t_d_n_teams_copilot.md
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Temp test audio
+*.wav
+*.pcm
+*.raw
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

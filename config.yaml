@@ -1,0 +1,36 @@
+app:
+  http_host: "127.0.0.1"
+  http_port: 8765
+  suggest_debounce_sec: 2.5
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  chunk_ms: 80                    # 2560 bytes/chunk (int16, 16kHz, mono)
+  queue_maxsize: 50               # ~4s buffer max; drops oldest chunk when full
+  silence_rms_threshold: 120      # int16 RMS threshold for silence gating
+  silence_hangover_sec: 1.5       # Keep streaming 1.5s after speech stops so STT finalizes cleanly
+  capture_mic: false              # Set true to also capture your own microphone ([ME])
+  linux_monitor_device: "@DEFAULT_MONITOR@"
+  linux_mic_device: "@DEFAULT_SOURCE@"
+  macos_device_keyword: "BlackHole 2ch"
+
+stt:
+  provider: "deepgram"
+  model: "nova-3"
+  language: "en"                  # Use "multi" for bilingual EN/VI meetings
+  endpointing_ms: 300
+  utterance_end_ms: 1000
+  keepalive_sec: 5
+
+llm:
+  translator_model: "gemini-3.5-flash-lite"
+  advisor_model: "gemini-3.5-flash-lite"
+  transcript_window_sec: 90       # Recent meeting seconds sent on /suggest
+  cache_ttl_sec: 7200             # 2 hours cache TTL for a meeting session
+  cache_min_chars: 8500           # ~2,048 tokens minimum for explicit Gemini Context Caching
+  context_dir: "context"
+
+transcript:
+  output_dir: "transcripts"       # Thư mục lưu file meeting_YYYY-MM-DD_HH-MM-SS.md khi bấm nút Save
+  auto_save_on_exit: true         # Tự động lưu khi đóng app nếu có câu mới chưa được Save
