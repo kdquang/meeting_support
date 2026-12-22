@@ -71,7 +71,7 @@ class TranscriptBuffer:
         if cleaned_pending:
             last_text = entries[-1].text.strip().lower() if entries else ""
             if cleaned_pending.lower() != last_text:
-                lines.append(f"[{pending_speaker} (vừa nói/chưa chốt)]: {cleaned_pending}")
+                lines.append(f"[{pending_speaker} (live)]: {cleaned_pending}")
 
         if not lines:
             return "", ""

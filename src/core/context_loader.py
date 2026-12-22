@@ -143,7 +143,7 @@ def load_context_documents(context_dir: Path) -> tuple[str, list[str]]:
                 rel_name = f"docs/{file_path.name}"
                 file_names.append(rel_name)
                 sections.append(
-                    f"=== FILE: {rel_name} (TÀI LIỆU NỀN DỰ ÁN) ===\n{content}"
+                    f"=== FILE: {rel_name} (BACKGROUND DOC) ===\n{content}"
                 )
 
     today_path = context_dir / "today_update.md"
@@ -153,7 +153,7 @@ def load_context_documents(context_dir: Path) -> tuple[str, list[str]]:
             file_names.append("today_update.md")
             sections.append(
                 "=== SOURCE OF TRUTH: today_update.md "
-                "(CẬP NHẬT MỚI NHẤT HÔM NAY - ƯU TIÊN CAO NHẤT KHI CÓ MÂU THUẪN) ===\n"
+                "(LATEST UPDATE - HIGHEST PRIORITY ON CONFLICT) ===\n"
                 f"{content}"
             )
     else:

@@ -19,20 +19,27 @@ logger = logging.getLogger(__name__)
 BYTES_PER_SECOND_16K_MONO = 32000.0
 
 
+STTProvider = Literal["deepgram", "assemblyai", "speechmatics"]
+
+
 @dataclass(slots=True)
 class BudgetStatus:
     deepgram_today_usd: float
     assemblyai_today_usd: float
+    speechmatics_today_usd: float
     gemini_today_usd: float
     today_total_usd: float
     deepgram_month_usd: float
     assemblyai_month_usd: float
+    speechmatics_month_usd: float
     gemini_month_usd: float
     session_minutes: float
     deepgram_soft_hit: bool
     deepgram_hard_hit: bool
     assemblyai_soft_hit: bool
     assemblyai_hard_hit: bool
+    speechmatics_soft_hit: bool
+    speechmatics_hard_hit: bool
     session_limit_hit: bool
     gemini_soft_hit: bool
     gemini_hard_hit: bool
@@ -46,6 +53,9 @@ def _empty_day_record() -> dict[str, Any]:
         "assemblyai_them_sec": 0.0,
         "assemblyai_me_sec": 0.0,
         "assemblyai_usd": 0.0,
+        "speechmatics_them_sec": 0.0,
+        "speechmatics_me_sec": 0.0,
+        "speechmatics_usd": 0.0,
         "gemini_translate_calls": 0,
         "gemini_advisor_calls": 0,
         "gemini_input_tokens": 0,
@@ -153,15 +163,37 @@ class UsageTracker:
         self._dirty = True
         return usd
 
+    def add_speechmatics_bytes(
+        self,
+        num_bytes: int,
+        speaker: SpeakerLabel = "THEM",
+    ) -> float:
+        """Record Speechmatics 16kHz PCM bytes streamed and return incremental USD cost."""
+        if num_bytes <= 0:
+            return 0.0
+        _, day_key = self._ensure_month_loaded()
+        sec = num_bytes / BYTES_PER_SECOND_16K_MONO
+        usd = (sec / 60.0) * self._pricing.speechmatics_per_min
+
+        sec_field = "speechmatics_them_sec" if speaker == "THEM" else "speechmatics_me_sec"
+        for bucket in (self._month_data[day_key], self._session):
+            bucket[sec_field] = float(bucket.get(sec_field, 0.0)) + sec
+            bucket["speechmatics_usd"] = float(bucket.get("speechmatics_usd", 0.0)) + usd
+
+        self._dirty = True
+        return usd
+
     def add_stt_bytes(
         self,
         num_bytes: int,
         speaker: SpeakerLabel = "THEM",
-        provider: Literal["deepgram", "assemblyai"] = "deepgram",
+        provider: STTProvider = "deepgram",
         use_keyterms: bool = True,
     ) -> float:
         if provider == "assemblyai":
             return self.add_assemblyai_bytes(num_bytes=num_bytes, speaker=speaker)
+        if provider == "speechmatics":
+            return self.add_speechmatics_bytes(num_bytes=num_bytes, speaker=speaker)
         return self.add_deepgram_bytes(
             num_bytes=num_bytes,
             speaker=speaker,
@@ -225,25 +257,31 @@ class UsageTracker:
         day = self._month_data[day_key]
         dg_today = float(day.get("deepgram_usd", 0.0))
         aai_today = float(day.get("assemblyai_usd", 0.0))
+        sm_today = float(day.get("speechmatics_usd", 0.0))
         gem_today = float(day.get("gemini_usd", 0.0))
         dg_month = sum(float(rec.get("deepgram_usd", 0.0)) for rec in self._month_data.values())
         aai_month = sum(float(rec.get("assemblyai_usd", 0.0)) for rec in self._month_data.values())
+        sm_month = sum(float(rec.get("speechmatics_usd", 0.0)) for rec in self._month_data.values())
         gem_month = sum(float(rec.get("gemini_usd", 0.0)) for rec in self._month_data.values())
         session_min = (time.monotonic() - self._session_start_mono) / 60.0
 
         return BudgetStatus(
             deepgram_today_usd=dg_today,
             assemblyai_today_usd=aai_today,
+            speechmatics_today_usd=sm_today,
             gemini_today_usd=gem_today,
-            today_total_usd=dg_today + aai_today + gem_today,
+            today_total_usd=dg_today + aai_today + sm_today + gem_today,
             deepgram_month_usd=dg_month,
             assemblyai_month_usd=aai_month,
+            speechmatics_month_usd=sm_month,
             gemini_month_usd=gem_month,
             session_minutes=session_min,
             deepgram_soft_hit=dg_today >= self._budget.deepgram_daily_soft_usd,
             deepgram_hard_hit=dg_today >= self._budget.deepgram_daily_hard_usd,
             assemblyai_soft_hit=aai_today >= self._budget.assemblyai_daily_soft_usd,
             assemblyai_hard_hit=aai_today >= self._budget.assemblyai_daily_hard_usd,
+            speechmatics_soft_hit=sm_today >= self._budget.speechmatics_daily_soft_usd,
+            speechmatics_hard_hit=sm_today >= self._budget.speechmatics_daily_hard_usd,
             session_limit_hit=session_min >= self._budget.max_session_minutes,
             gemini_soft_hit=gem_month >= self._budget.gemini_monthly_soft_usd,
             gemini_hard_hit=gem_month >= self._budget.gemini_monthly_hard_usd,
@@ -251,36 +289,34 @@ class UsageTracker:
 
     def format_header_cost(
         self,
-        active_provider: Literal["deepgram", "assemblyai"] | None = None,
+        active_provider: STTProvider | None = None,
     ) -> str:
         st = self.get_budget_status()
         gem_part = f"Gem ${st.gemini_month_usd:.2f}/${self._budget.gemini_monthly_hard_usd:.2f}"
-        if st.deepgram_today_usd > 0 and st.assemblyai_today_usd > 0:
-            return (
-                f"DG ${st.deepgram_today_usd:.3f} | "
-                f"AAI ${st.assemblyai_today_usd:.3f} | "
-                f"{gem_part}"
-            )
-        if active_provider == "assemblyai" or (
-            st.assemblyai_today_usd > 0 and st.deepgram_today_usd == 0
-        ):
-            return (
-                f"AAI ${st.assemblyai_today_usd:.3f} | "
-                f"{gem_part} | Today ${st.today_total_usd:.3f}"
-            )
-        return (
-            f"DG ${st.deepgram_today_usd:.3f} | "
-            f"{gem_part} | Today ${st.today_total_usd:.3f}"
-        )
+        if active_provider == "speechmatics":
+            stt_part = f"SM ${st.speechmatics_today_usd:.3f}"
+        elif active_provider == "assemblyai":
+            stt_part = f"AAI ${st.assemblyai_today_usd:.3f}"
+        elif active_provider == "deepgram":
+            stt_part = f"DG ${st.deepgram_today_usd:.3f}"
+        elif st.speechmatics_today_usd > 0 and st.assemblyai_today_usd == 0 and st.deepgram_today_usd == 0:
+            stt_part = f"SM ${st.speechmatics_today_usd:.3f}"
+        elif st.assemblyai_today_usd > 0 and st.deepgram_today_usd == 0:
+            stt_part = f"AAI ${st.assemblyai_today_usd:.3f}"
+        else:
+            stt_part = f"DG ${st.deepgram_today_usd:.3f}"
+        return f"{stt_part} | {gem_part} | Today ${st.today_total_usd:.3f}"
 
     def format_cost_tooltip(self) -> str:
         st = self.get_budget_status()
         return (
-            f"Deepgram:   Hôm nay ${st.deepgram_today_usd:.4f} / ${self._budget.deepgram_daily_hard_usd:.2f} | "
-            f"Tháng ${st.deepgram_month_usd:.4f}\n"
-            f"AssemblyAI: Hôm nay ${st.assemblyai_today_usd:.4f} / ${self._budget.assemblyai_daily_hard_usd:.2f} | "
+            f"AssemblyAI:   Hôm nay ${st.assemblyai_today_usd:.4f} / ${self._budget.assemblyai_daily_hard_usd:.2f} | "
             f"Tháng ${st.assemblyai_month_usd:.4f}\n"
-            f"Gemini:     Hôm nay ${st.gemini_today_usd:.4f} | "
+            f"Speechmatics: Hôm nay ${st.speechmatics_today_usd:.4f} / ${self._budget.speechmatics_daily_hard_usd:.2f} | "
+            f"Tháng ${st.speechmatics_month_usd:.4f}\n"
+            f"Deepgram:     Hôm nay ${st.deepgram_today_usd:.4f} / ${self._budget.deepgram_daily_hard_usd:.2f} | "
+            f"Tháng ${st.deepgram_month_usd:.4f}\n"
+            f"Gemini:       Hôm nay ${st.gemini_today_usd:.4f} | "
             f"Tháng ${st.gemini_month_usd:.4f} / ${self._budget.gemini_monthly_hard_usd:.2f}\n"
             f"Tổng hôm nay: ${st.today_total_usd:.4f}"
         )
@@ -292,20 +328,28 @@ class UsageTracker:
         aai_them_min = float(s.get("assemblyai_them_sec", 0.0)) / 60.0
         aai_me_min = float(s.get("assemblyai_me_sec", 0.0)) / 60.0
         aai_usd = float(s.get("assemblyai_usd", 0.0))
+        sm_them_min = float(s.get("speechmatics_them_sec", 0.0)) / 60.0
+        sm_me_min = float(s.get("speechmatics_me_sec", 0.0)) / 60.0
+        sm_usd = float(s.get("speechmatics_usd", 0.0))
         aai_part = (
             f"AssemblyAI: THEM={aai_them_min:.2f}m ME={aai_me_min:.2f}m (${aai_usd:.4f}) | "
             if (aai_them_min > 0 or aai_me_min > 0 or aai_usd > 0)
             else ""
         )
+        sm_part = (
+            f"Speechmatics: THEM={sm_them_min:.2f}m ME={sm_me_min:.2f}m (${sm_usd:.4f}) | "
+            if (sm_them_min > 0 or sm_me_min > 0 or sm_usd > 0)
+            else ""
+        )
         return (
             f"Session usage summary | "
             f"Deepgram: THEM={them_min:.2f}m ME={me_min:.2f}m (${s['deepgram_usd']:.4f}) | "
-            f"{aai_part}"
+            f"{aai_part}{sm_part}"
             f"Gemini: translate={s['gemini_translate_calls']} (${s['gemini_translate_usd']:.4f}), "
             f"advisor={s['gemini_advisor_calls']} (${s['gemini_advisor_usd']:.4f}), "
             f"cache_storage=${s['gemini_cache_storage_usd']:.4f}, "
             f"thoughts={s['gemini_thoughts_tokens']} tok | "
-            f"Total=${s['deepgram_usd'] + aai_usd + s['gemini_usd']:.4f}"
+            f"Total=${s['deepgram_usd'] + aai_usd + sm_usd + s['gemini_usd']:.4f}"
         )
 
     def flush(self) -> None:

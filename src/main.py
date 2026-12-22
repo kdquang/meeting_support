@@ -14,9 +14,16 @@ import qasync
 
 from src.audio.base import AudioChunk, BaseAudioCapturer, SpeakerLabel
 from src.audio.factory import create_speaker_capturer
-from src.config import Settings, load_settings
+from src.config import EnvSecrets, Settings, load_settings
 from src.core.llm_engine import DualLLMEngine
-from src.core.stt_factory import FailoverSTTClient, STTProviderName
+from src.core.stt_factory import (
+    ALL_STT_PROVIDERS,
+    FailoverSTTClient,
+    STT_PROVIDER_LABELS,
+    STTProviderName,
+    get_provider_key_env_name,
+    has_provider_key,
+)
 from src.core.transcript_buffer import TranscriptBuffer
 from src.core.transcript_recorder import TranscriptRecorder
 from src.core.trigger_server import TriggerServer
@@ -56,6 +63,9 @@ class TeamsCopilotApp:
         self._paused = False
         self._mic_enabled = False
         self._mic_lock = asyncio.Lock()
+        self._pause_lock = asyncio.Lock()
+        self._stt_switch_lock = asyncio.Lock()
+        self._selected_stt_provider: STTProviderName | None = None
         self._budget_override_active = False
         self._translation_budget_blocked = False
         self._last_suggest_ts = 0.0
@@ -94,8 +104,15 @@ class TeamsCopilotApp:
             on_interim=self._handle_interim if speaker == "THEM" else None,
             on_status=self._handle_stt_status if speaker == "THEM" else None,
             on_audio_bytes=self._handle_audio_bytes,
+            on_provider_changed=self._handle_stt_provider_changed if speaker == "THEM" else None,
+            provider_override=self._selected_stt_provider,
         )
-        await stt_client.start(queue)
+        if not self._paused:
+            await stt_client.start(queue)
+        else:
+            # Keep WebSocket closed while paused to prevent idle STT billing/timeouts
+            if speaker == "THEM":
+                self._handle_stt_provider_changed(stt_client.active_provider)
 
         self._audio_queues[speaker] = queue
         self._capturers[speaker] = capturer
@@ -135,12 +152,18 @@ class TeamsCopilotApp:
         self._overlay.save_requested.connect(self.save_transcript)
         self._overlay.mic_toggled.connect(lambda: self._spawn(self.toggle_mic()))
         self._overlay.thinking_toggled.connect(self.toggle_thinking)
+        self._overlay.stt_provider_selected.connect(
+            lambda provider: self._spawn(self.switch_stt_provider(provider))
+        )
 
         if self._tray is not None:
             self._tray.toggle_visibility_requested.connect(self._overlay.toggle_visibility)
             self._tray.suggest_requested.connect(self.try_trigger_suggestion)
             self._tray.pause_toggled.connect(self.toggle_pause)
             self._tray.mic_toggled.connect(lambda: self._spawn(self.toggle_mic()))
+            self._tray.stt_provider_selected.connect(
+                lambda provider: self._spawn(self.switch_stt_provider(provider))
+            )
             self._tray.save_requested.connect(self.save_transcript)
             self._tray.reload_requested.connect(lambda: self._spawn(self.reload_context()))
 
@@ -203,11 +226,74 @@ class TeamsCopilotApp:
             self._overlay.set_status(status, color="#EF4444")
             return
         st = self._usage.get_budget_status()
-        if st.deepgram_soft_hit or st.assemblyai_soft_hit or st.gemini_soft_hit:
+        if (
+            st.deepgram_soft_hit
+            or st.assemblyai_soft_hit
+            or st.speechmatics_soft_hit
+            or st.gemini_soft_hit
+        ):
             self._overlay.set_status(status, color="#F59E0B")
         else:
             color = "#10B981" if "Đang nghe" in status else "#F59E0B"
             self._overlay.set_status(status, color=color)
+
+    def _provider_key_availability(self) -> dict[str, bool]:
+        return {p: has_provider_key(self._settings, p) for p in ALL_STT_PROVIDERS}
+
+    def _handle_stt_provider_changed(self, provider: STTProviderName) -> None:
+        self._overlay.set_stt_provider_ui(provider, available_keys=self._provider_key_availability())
+        if self._tray is not None:
+            self._tray.set_stt_provider(provider)
+        self._refresh_budget_ui()
+
+    async def switch_stt_provider(self, provider: str) -> None:
+        """Live-switch active STT model (AssemblyAI / Speechmatics / Deepgram) from the UI."""
+        if provider not in ALL_STT_PROVIDERS:
+            return
+        target: STTProviderName = provider  # type: ignore[assignment]
+        async with self._stt_switch_lock:
+            them_stt = self._stt_clients.get("THEM")
+            current = them_stt.active_provider if them_stt is not None else self._selected_stt_provider
+            if not has_provider_key(self._settings, target):
+                # Hot-reload .env secrets in case the user just pasted a new key without restarting
+                try:
+                    fresh = EnvSecrets()
+                    self._settings.deepgram_api_key = fresh.deepgram_api_key.strip()
+                    self._settings.assemblyai_api_key = fresh.assemblyai_api_key.strip()
+                    self._settings.speechmatics_api_key = fresh.speechmatics_api_key.strip()
+                except Exception:
+                    pass
+            if not has_provider_key(self._settings, target):
+                env_name = get_provider_key_env_name(target)
+                self._overlay.set_status(f"Thiếu {env_name} trong .env", color="#EF4444")
+                if current is not None:
+                    self._overlay.set_stt_provider_ui(
+                        current, available_keys=self._provider_key_availability()
+                    )
+                    if self._tray is not None:
+                        self._tray.set_stt_provider(current)
+                return
+
+            if current == target and self._selected_stt_provider == target:
+                self._overlay.set_stt_provider_ui(
+                    target, available_keys=self._provider_key_availability()
+                )
+                return
+
+            self._selected_stt_provider = target
+            self._overlay.clear_interim_text()
+            self._overlay.set_stt_provider_ui(target, available_keys=self._provider_key_availability())
+            if self._tray is not None:
+                self._tray.set_stt_provider(target)
+
+            try:
+                for stt in list(self._stt_clients.values()):
+                    await stt.switch_provider(target)
+                self._refresh_budget_ui()
+                logger.info("Switched active STT provider to %s", STT_PROVIDER_LABELS[target])
+            except Exception as exc:
+                logger.error("Failed switching STT provider to %s: %s", target, exc)
+                self._overlay.set_status(f"Lỗi chuyển {STT_PROVIDER_LABELS[target]}", color="#EF4444")
 
     async def _handle_utterance(self, text: str, speaker: str) -> None:
         self._transcript_buffer.add(text, speaker=speaker)  # type: ignore[arg-type]
@@ -357,6 +443,43 @@ class TeamsCopilotApp:
         new_level = self._llm.toggle_advisor_thinking_level()
         self._overlay.set_thinking_ui(new_level)
 
+    @staticmethod
+    def _drain_audio_queue(queue: asyncio.Queue[AudioChunk] | None) -> None:
+        if queue is None:
+            return
+        while not queue.empty():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _sync_stt_pause_state(self) -> None:
+        """Close STT WebSockets on Pause (stops session billing) and reconnect on Resume."""
+        async with self._pause_lock:
+            if self._shutdown_done:
+                return
+            if self._paused:
+                for speaker, stt in list(self._stt_clients.items()):
+                    try:
+                        await stt.stop()
+                    except Exception as exc:
+                        logger.debug("Ignoring STT stop error on pause [%s]: %s", speaker, exc)
+                    self._drain_audio_queue(self._audio_queues.get(speaker))
+                logger.info("Paused STT sessions cleanly (WebSockets closed)")
+            else:
+                for speaker, stt in list(self._stt_clients.items()):
+                    queue = self._audio_queues.get(speaker)
+                    if queue is None:
+                        continue
+                    self._drain_audio_queue(queue)
+                    try:
+                        await stt.start(queue)
+                    except Exception as exc:
+                        logger.error("Failed resuming STT [%s]: %s", speaker, exc)
+                        if speaker == "THEM":
+                            self._overlay.set_status("Lỗi nối lại STT", color="#EF4444")
+                logger.info("Resumed STT sessions cleanly")
+
     def toggle_pause(self, auto_reason: str | None = None) -> None:
         if auto_reason is not None:
             # Forced auto-pause by budget/session guardrail
@@ -367,10 +490,12 @@ class TeamsCopilotApp:
                 # User explicitly clicked Resume -> allow continuing past soft/hard limit
                 self._budget_override_active = True
 
-        for capturer in self._capturers.values():
+        for speaker, capturer in self._capturers.items():
             if self._paused:
                 capturer.pause()
+                self._drain_audio_queue(self._audio_queues.get(speaker))
             else:
+                self._drain_audio_queue(self._audio_queues.get(speaker))
                 capturer.resume()
         if self._paused:
             self._overlay.clear_interim_text()
@@ -379,6 +504,7 @@ class TeamsCopilotApp:
         self._overlay.set_paused_ui(self._paused, reason=auto_reason)
         if self._tray is not None:
             self._tray.set_paused(self._paused)
+        self._spawn(self._sync_stt_pause_state())
 
     async def reload_context(self) -> None:
         self._overlay.set_status("Đang nạp lại tài liệu...", color="#38BDF8")
@@ -420,9 +546,19 @@ class TeamsCopilotApp:
                 warn_level="hard",
                 tooltip=cost_tip,
             )
-        elif st.deepgram_hard_hit or st.assemblyai_hard_hit or st.session_limit_hit:
+        elif (
+            st.deepgram_hard_hit
+            or st.assemblyai_hard_hit
+            or st.speechmatics_hard_hit
+            or st.session_limit_hit
+        ):
             self._overlay.set_cost_text(cost_text, warn_level="hard", tooltip=cost_tip)
-        elif st.deepgram_soft_hit or st.assemblyai_soft_hit or st.gemini_soft_hit:
+        elif (
+            st.deepgram_soft_hit
+            or st.assemblyai_soft_hit
+            or st.speechmatics_soft_hit
+            or st.gemini_soft_hit
+        ):
             self._overlay.set_cost_text(cost_text, warn_level="soft", tooltip=cost_tip)
             if not self._paused:
                 self._overlay.set_status(f"Cảnh báo ngân sách (${st.today_total_usd:.2f})", color="#F59E0B")
@@ -431,12 +567,16 @@ class TeamsCopilotApp:
 
         # B3: Auto-pause on active STT provider daily hard cap or max_session_minutes unless manually resumed
         if not self._paused and not self._budget_override_active:
-            if st.deepgram_hard_hit and active_provider != "assemblyai":
+            if st.deepgram_hard_hit and active_provider == "deepgram":
                 reason = f"Tạm dừng: chạm trần Deepgram (${st.deepgram_today_usd:.2f})"
                 logger.warning(reason)
                 self.toggle_pause(auto_reason=reason)
             elif st.assemblyai_hard_hit and active_provider == "assemblyai":
                 reason = f"Tạm dừng: chạm trần AssemblyAI (${st.assemblyai_today_usd:.2f})"
+                logger.warning(reason)
+                self.toggle_pause(auto_reason=reason)
+            elif st.speechmatics_hard_hit and active_provider == "speechmatics":
+                reason = f"Tạm dừng: chạm trần Speechmatics (${st.speechmatics_today_usd:.2f})"
                 logger.warning(reason)
                 self.toggle_pause(auto_reason=reason)
             elif st.session_limit_hit:

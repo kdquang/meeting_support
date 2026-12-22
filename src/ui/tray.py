@@ -6,7 +6,7 @@ import logging
 import platform
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 logger = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ class CopilotSystemTray(QObject):
     suggest_requested = Signal()
     pause_toggled = Signal()
     mic_toggled = Signal()
+    stt_provider_selected = Signal(str)
     save_requested = Signal()
     reload_requested = Signal()
     quit_requested = Signal()
@@ -59,6 +60,7 @@ class CopilotSystemTray(QObject):
         self._menu: QMenu | None = None
         self._pause_action: QAction | None = None
         self._mic_action: QAction | None = None
+        self._stt_actions: dict[str, QAction] = {}
         self._last_color: str = "#F59E0B"
 
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -83,6 +85,20 @@ class CopilotSystemTray(QObject):
 
         self._mic_action = menu.addAction("Bật Mic [ME]")
         self._mic_action.triggered.connect(self.mic_toggled.emit)
+
+        stt_menu = menu.addMenu("Chọn Model STT")
+        stt_group = QActionGroup(stt_menu)
+        stt_group.setExclusive(True)
+        for key, label in (
+            ("assemblyai", "AssemblyAI (Universal-Streaming v3)"),
+            ("speechmatics", "Speechmatics (Realtime Enhanced)"),
+            ("deepgram", "Deepgram (Nova-3)"),
+        ):
+            act = stt_menu.addAction(label)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _checked=False, p=key: self.stt_provider_selected.emit(p))
+            stt_group.addAction(act)
+            self._stt_actions[key] = act
 
         save_act = menu.addAction("Lưu hội thoại  (Ctrl+Alt+S)")
         save_act.triggered.connect(self.save_requested.emit)
@@ -131,6 +147,10 @@ class CopilotSystemTray(QObject):
     def set_mic(self, enabled: bool) -> None:
         if self._mic_action is not None:
             self._mic_action.setText("Tắt Mic [ME]" if enabled else "Bật Mic [ME]")
+
+    def set_stt_provider(self, provider: str) -> None:
+        for key, act in self._stt_actions.items():
+            act.setChecked(key == provider)
 
     def cleanup(self) -> None:
         if self._tray is not None:

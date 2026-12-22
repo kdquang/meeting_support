@@ -26,8 +26,20 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.config import BudgetConfig, PricingConfig, load_settings
 from src.core.context_loader import CACHE_DISPLAY_NAME, ContextLoader
-from src.core.llm_engine import DualLLMEngine, try_local_social_translation
+from src.core.llm_engine import DualLLMEngine, _strip_translation_prefix, try_local_social_translation
+from src.core.stt_assemblyai import (
+    extract_progressive_chunks,
+    is_dangling_end_word,
+    split_into_sentences,
+)
 from src.core.stt_deepgram import DeepgramSTTClient, _should_flush_final_parts, split_ready_and_tail
+from src.core.stt_factory import resolve_stt_providers
+from src.core.stt_speechmatics import (
+    SpeechmaticsSTTClient,
+    clean_leading_punctuation,
+    ends_with_fake_dangling_period,
+    extract_speechmatics_transcript,
+)
 from src.core.transcript_buffer import TranscriptBuffer
 from src.core.usage_tracker import UsageTracker
 
@@ -87,10 +99,19 @@ def test_t1_and_d3_flushing() -> None:
 def test_t4_local_social_phrases() -> None:
     assert try_local_social_translation("Okay.") == "OK."
     assert try_local_social_translation("Okay. Got it.") == "OK. Hiểu rồi."
+    assert try_local_social_translation("Got it. Okay, fine.") == "Hiểu rồi. OK. Được thôi."
+    assert try_local_social_translation("Sounds good, makes sense!") == "Nghe ổn đấy. Hợp lý."
+    assert try_local_social_translation("Hold on, one second.") == "Chờ chút nhé. Chờ một chút."
     assert try_local_social_translation("Um, sure, thank you!") == "Được. Cảm ơn."
     assert try_local_social_translation("No problem.") == "Không vấn đề gì."
     assert try_local_social_translation("Okay, let's migrate BigQuery now.") is None
-    print("  [PASS] T4: Local social phrase fast-path verified")
+
+    # Verify English live tag in TranscriptBuffer
+    buf = TranscriptBuffer()
+    buf.add("Can we partition by date?", speaker="THEM")
+    _, latest = buf.format_for_advisor(pending_text="and also cluster by tenant")
+    assert "[THEM (live)]: and also cluster by tenant" in latest
+    print("  [PASS] T4: Expanded 0ms local social fast-path & English [live] tag verified")
 
 
 def test_t5_per_model_thinking_and_25_support() -> None:
@@ -108,7 +129,11 @@ def test_t5_per_model_thinking_and_25_support() -> None:
     engine._thinking_disabled_by_model["model-a"] = True
     assert engine._thinking_config_for("model-a", "low") is None
     assert engine._thinking_config_for("model-b", "low") is not None
-    print("  [PASS] T5: Per-model thinking config & 2.5 compatibility verified")
+    # Translator prompt caching (same object returned when glossary unchanged)
+    p1 = engine._get_translator_system_instruction()
+    p2 = engine._get_translator_system_instruction()
+    assert p1 is p2
+    print("  [PASS] T5: Per-model thinking config, 2.5 compatibility & prompt cache verified")
 
 
 async def test_a1_lazy_cache_and_orphan_cleanup() -> None:
@@ -222,8 +247,120 @@ def test_ui_new_buttons() -> None:
     assert win._think_btn.text() == "Think: Low"
     win.set_cost_text("Today $0.050 | Gem $0.12/$3.00", warn_level="soft")
     assert "Today $0.050" in win._cost_badge.text()
+
+    stt_picks: list[str] = []
+    win.stt_provider_selected.connect(stt_picks.append)
+    win.set_stt_provider_ui(
+        "assemblyai",
+        available_keys={"assemblyai": True, "speechmatics": False, "deepgram": True},
+    )
+    assert win._stt_btn.text() == "STT: AssemblyAI ▾"
+    assert "[chưa có key]" in win._stt_actions["speechmatics"].text()
+    win._stt_actions["speechmatics"].trigger()
+    assert stt_picks == ["speechmatics"]
+    win.set_stt_provider_ui("speechmatics")
+    assert win._stt_btn.text() == "STT: Speechmatics ▾"
+    assert win._stt_actions["speechmatics"].isChecked()
+
+    from src.ui.overlay import render_suggestion_html
+    rendered = render_suggestion_html(
+        "Q: Transform ETA\n[NOT IN DOCS]\n1. (Short): Let me check. [src: today_update.md]"
+    )
+    assert "[NOT IN DOCS]" in rendered and "[src: today_update.md]" in rendered
+
     win.close()
-    print("  [PASS] UI: Mic toggle, Think toggle, and CostBadge verified")
+    print("  [PASS] UI: Mic toggle, Think toggle, STT model switcher, and CostBadge verified")
+
+
+def test_assemblyai_anti_chop_and_vi_prefix() -> None:
+    # Must NOT chop right after dangling words like 'to', 'the', 'uh', 'just'
+    assert is_dangling_end_word("the") is True
+    assert is_dangling_end_word("to") is True
+    assert is_dangling_end_word("uh,") is True
+    assert is_dangling_end_word("description.") is False
+
+    # Simulate speaker pausing 400ms after "...related to the" (13 words ending on dangling 'the')
+    raw_words = "Now for the reaction part since reaction is pretty much related to the kind of LinkedIn".split()
+    word_objs = []
+    t = 0
+    for idx, w in enumerate(raw_words):
+        if idx == 13:
+            t += 450  # acoustic pause right after "the"
+        word_objs.append({"text": w, "start": t, "end": t + 120, "word_is_final": True})
+        t += 150
+    chunks, consumed = extract_progressive_chunks(word_objs, 0)
+    assert chunks, "Expected a progressive chunk before the pause"
+    assert not is_dangling_end_word(chunks[0].split()[-1]), f"Chunk ended on dangling word: {chunks[0]}"
+
+    # Long run-on sentence (>=22 words) should split at natural comma instead of clumping 30+ words
+    long_runon = (
+        "Let me ask, 2 types only, it can be either video or image because I do have a description box, "
+        "which will suffice the text description part cleanly for every single post."
+    )
+    parts = split_into_sentences(long_runon)
+    assert len(parts) >= 2, f"Expected long run-on to split: {parts}"
+
+    # Short 'Okay.' must NOT bloat an already-long sentence
+    with_ack = (
+        "Let me ask 2 types only it can be either video or image because I do have a description box. Okay."
+    )
+    parts2 = split_into_sentences(with_ack)
+    assert len(parts2) == 2 and parts2[1] == "Okay.", f"Unexpected ack split: {parts2}"
+
+    # Strip accidental 'VI:' prefix from translator output
+    assert _strip_translation_prefix("VI: hoặc chỉ là text description.") == "hoặc chỉ là text description."
+    assert _strip_translation_prefix("-> OK team.") == "OK team."
+    print("  [PASS] AssemblyAI anti-chop segmentation, run-on split & VI: prefix strip verified")
+
+
+def test_speechmatics_client_and_routing() -> None:
+    s = load_settings()
+    s.speechmatics_api_key = "sm-test-key"
+    s.assemblyai_api_key = "aai-test-key"
+    s.deepgram_api_key = ""
+
+    sm = SpeechmaticsSTTClient(s, glossary_terms=["BigQuery", "Airflow"])
+    start_msg = sm._build_start_recognition_msg()
+    assert start_msg["message"] == "StartRecognition"
+    assert start_msg["audio_format"]["encoding"] == "pcm_s16le"
+    assert start_msg["transcription_config"]["operating_point"] == s.stt.speechmatics_operating_point
+    assert start_msg["transcription_config"]["additional_vocab"][0]["content"] == "BigQuery"
+
+    # Extract transcript from both metadata.transcript and results fallback
+    assert extract_speechmatics_transcript({"metadata": {"transcript": "Hello world."}}) == "Hello world."
+    assert (
+        extract_speechmatics_transcript(
+            {
+                "results": [
+                    {"alternatives": [{"content": "Hello"}]},
+                    {"alternatives": [{"content": "world"}]},
+                    {"attaches_to": "previous", "alternatives": [{"content": "."}]},
+                ]
+            }
+        )
+        == "Hello world."
+    )
+
+    # Leading orphaned punctuation cleanup & synthetic dangling period guard
+    assert clean_leading_punctuation(", because each post will get") == "because each post will get"
+    assert clean_leading_punctuation(". So reaction ID basically means") == "So reaction ID basically means"
+    assert clean_leading_punctuation(" , . ") == ""
+    assert ends_with_fake_dangling_period("Emojis, meaning it's a.") is True
+    assert ends_with_fake_dangling_period("So in that case, for each post, I have to get.") is True
+    assert ends_with_fake_dangling_period("Something like that.") is False
+    assert ends_with_fake_dangling_period("I'll get all the posts with post ID.") is False
+
+    # Provider chain resolution with manual override
+    chain = resolve_stt_providers(s, preferred_override="speechmatics")
+    assert chain[0] == "speechmatics" and "assemblyai" in chain
+
+    # Usage tracker Speechmatics billing
+    with tempfile.TemporaryDirectory() as tmp:
+        tracker = UsageTracker(Path(tmp), s.pricing, s.budget)
+        usd = tracker.add_stt_bytes(32000 * 60, speaker="THEM", provider="speechmatics")
+        assert abs(usd - s.pricing.speechmatics_per_min) < 1e-6
+        assert "SM $" in tracker.format_header_cost(active_provider="speechmatics")
+    print("  [PASS] Speechmatics StartRecognition, transcript parser, routing & billing verified")
 
 
 async def test_live_5_advisor_scenarios() -> None:
@@ -234,11 +371,11 @@ async def test_live_5_advisor_scenarios() -> None:
         ctx_dir = Path(tmp)
         (ctx_dir / "docs").mkdir()
         (ctx_dir / "today_update.md").write_text(
-            "- Dự án: Data Pipeline Migration (Postgres -> BigQuery)\n"
-            "- Vai trò của tôi: Data Engineer phụ trách luồng ETL\n"
-            "- Đã xong: Ingestion từ Postgres sang BigQuery (chạy ổn định 3 ngày, 0 lỗi).\n"
-            "- Đang làm: Tối ưu query bước Transform (giảm thời gian chạy từ 45p xuống ~15p), dự kiến xong thứ 5.\n"
-            "- Blocker: Đang chờ team Infra cấp quyền IAM cho Airflow DAG chạy backfill trên production.\n",
+            "- Project: Data Pipeline Migration (Postgres -> BigQuery)\n"
+            "- My role: Data Engineer owning the ETL pipeline\n"
+            "- Done: Postgres -> BigQuery ingestion (stable for 3 days, 0 errors).\n"
+            "- In progress: Transform query optimization (cutting runtime from 45m to ~15m), ETA Thursday.\n"
+            "- Blocker: Waiting on Infra team for IAM permissions to run Airflow DAG backfill on prod.\n",
             encoding="utf-8",
         )
         settings.llm.context_dir = str(ctx_dir)
@@ -247,13 +384,13 @@ async def test_live_5_advisor_scenarios() -> None:
         await engine.initialize()
 
         scenarios = [
-            ("1. Transform progress (expect 45->15m, Thursday, [nguồn: today_update.md])",
+            ("1. Transform progress (expect 45->15m, Thursday, [src: today_update.md])",
              "[THEM]: How is the transform query optimization going and when will it be done?"),
             ("2. Blocker (expect Infra IAM for Airflow DAG backfill)",
              "[THEM]: Are there any blockers preventing us from running the backfill on prod?"),
-            ("3. Missing internal fact (expect [KHÔNG CÓ TRONG TÀI LIỆU])",
+            ("3. Missing internal fact (expect [NOT IN DOCS])",
              "[THEM]: What exact budget did Finance approve for Snowflake in Q4?"),
-            ("4. General best practice (expect [KIẾN THỨC CHUNG])",
+            ("4. General best practice (expect [GENERAL KNOWLEDGE])",
              "[THEM]: In general, what are the best practices for partitioning large analytical tables?"),
             ("5. Follow-up referencing [ME] channel",
              "[ME]: I mentioned earlier we can run a dry-run backfill on staging first tomorrow morning.\n"
@@ -291,6 +428,8 @@ async def main() -> int:
     await test_a1_lazy_cache_and_orphan_cleanup()
     test_b1_b3_usage_tracker_and_caps()
     test_ui_new_buttons()
+    test_assemblyai_anti_chop_and_vi_prefix()
+    test_speechmatics_client_and_routing()
 
     if args.live:
         await test_live_5_advisor_scenarios()

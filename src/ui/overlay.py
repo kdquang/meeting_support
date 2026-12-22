@@ -8,6 +8,8 @@ import re
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
     QColor,
     QFont,
     QFontMetrics,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QSizeGrip,
     QSplitter,
@@ -92,6 +95,38 @@ QPushButton#ThinkBtnLow {
     background-color: rgba(139, 92, 246, 165);
     color: #FFFFFF;
     border: 1px solid rgba(196, 181, 253, 165);
+}
+QPushButton#SttBtn {
+    background-color: rgba(14, 165, 233, 130);
+    color: #F0F9FF;
+    border: 1px solid rgba(125, 211, 252, 145);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#SttBtn:hover {
+    background-color: rgba(14, 165, 233, 195);
+}
+QPushButton#SttBtn::menu-indicator {
+    image: none;
+    width: 0px;
+}
+QMenu {
+    background-color: #161822;
+    color: #E2E8F0;
+    border: 1px solid rgba(148, 163, 184, 90);
+    border-radius: 6px;
+    padding: 4px;
+    font-size: 11px;
+}
+QMenu::item {
+    padding: 5px 18px 5px 10px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background-color: rgba(56, 189, 248, 90);
+    color: #FFFFFF;
 }
 QPushButton#SuggestBtn {
     background-color: rgba(16, 185, 129, 190);
@@ -188,7 +223,7 @@ QSplitter::handle {
 """
 
 _OPTION_PREFIX_RE = re.compile(r"^(\s*[12]\.\s*(?:\([^)]+\):?)?)(.*)$")
-_SOURCE_TAG_RE = re.compile(r"(\[nguồn:[^\]]+\])", re.IGNORECASE)
+_SOURCE_TAG_RE = re.compile(r"(\[(?:src|nguồn):[^\]]+\])", re.IGNORECASE)
 _MAX_SUGGESTION_HISTORY = 10
 
 
@@ -203,21 +238,21 @@ def render_suggestion_html(raw_text: str) -> str:
             continue
         esc = html.escape(stripped)
 
-        if stripped.startswith("[LỖI]"):
+        if stripped.startswith(("[LỖI]", "[ERROR]")):
             html_lines.append(f'<div style="color:#FCA5A5; font-weight:600;">{esc}</div>')
-        elif "[KHÔNG CÓ TRONG TÀI LIỆU]" in stripped:
+        elif "[NOT IN DOCS]" in stripped or "[KHÔNG CÓ TRONG TÀI LIỆU]" in stripped:
             html_lines.append(
                 '<div style="margin:2px 0;"><span style="color:#FCA5A5; '
                 'background-color:rgba(239,68,68,0.28); font-weight:700; padding:1px 4px;">'
                 f"{esc}</span></div>"
             )
-        elif "[KIẾN THỨC CHUNG]" in stripped:
+        elif "[GENERAL KNOWLEDGE]" in stripped or "[KIẾN THỨC CHUNG]" in stripped:
             html_lines.append(
                 '<div style="margin:2px 0;"><span style="color:#7DD3FC; '
                 'background-color:rgba(56,189,248,0.22); font-weight:700; padding:1px 4px;">'
                 f"{esc}</span></div>"
             )
-        elif stripped.startswith(("Hỏi:", "Ý:")):
+        elif stripped.startswith(("Q:", "Intent:", "Hỏi:", "Ý:")):
             html_lines.append(
                 f'<div style="color:#94A3B8; font-size:10pt; font-style:italic; margin-bottom:3px;">'
                 f"{esc}</div>"
@@ -269,6 +304,7 @@ class OverlayWindow(QWidget):
     save_requested = Signal()
     mic_toggled = Signal()
     thinking_toggled = Signal()
+    stt_provider_selected = Signal(str)
     close_requested = Signal()
     status_changed = Signal(str, str)
 
@@ -408,13 +444,36 @@ class OverlayWindow(QWidget):
 
         header_vbox.addLayout(row1)
 
-        # Row 2: Slim cost & budget indicator (B2)
+        # Row 2: Slim cost & budget indicator (B2) + STT Model selector
         row2 = QHBoxLayout()
         row2.setSpacing(6)
         self._cost_badge = QLabel("Today $0.000 | Gem $0.00/$3.00", self._header)
         self._cost_badge.setObjectName("CostBadge")
         row2.addWidget(self._cost_badge)
         row2.addStretch(1)
+
+        self._stt_btn = QPushButton("STT: AssemblyAI ▾", self._header)
+        self._stt_btn.setObjectName("SttBtn")
+        self._stt_btn.setToolTip("Chọn model nhận diện giọng nói (chuyển trực tiếp không cần tắt app)")
+        self._stt_menu = QMenu(self._stt_btn)
+        self._stt_action_group = QActionGroup(self._stt_menu)
+        self._stt_action_group.setExclusive(True)
+        self._stt_actions: dict[str, QAction] = {}
+        self._stt_menu_labels: dict[str, str] = {
+            "assemblyai": "AssemblyAI (Universal-Streaming v3)",
+            "speechmatics": "Speechmatics (Realtime Enhanced)",
+            "deepgram": "Deepgram (Nova-3)",
+        }
+        for key, label in self._stt_menu_labels.items():
+            act = QAction(label, self._stt_menu)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _checked=False, p=key: self.stt_provider_selected.emit(p))
+            self._stt_action_group.addAction(act)
+            self._stt_menu.addAction(act)
+            self._stt_actions[key] = act
+        self._stt_btn.setMenu(self._stt_menu)
+        row2.addWidget(self._stt_btn)
+
         header_vbox.addLayout(row2)
 
         root_layout.addWidget(self._header)
@@ -579,6 +638,26 @@ class OverlayWindow(QWidget):
         self._think_btn.setObjectName("ThinkBtnLow" if is_low else "")
         self._think_btn.style().unpolish(self._think_btn)
         self._think_btn.style().polish(self._think_btn)
+
+    def set_stt_provider_ui(
+        self,
+        provider: str,
+        available_keys: dict[str, bool] | None = None,
+    ) -> None:
+        short_names = {
+            "assemblyai": "AssemblyAI",
+            "speechmatics": "Speechmatics",
+            "deepgram": "Deepgram",
+        }
+        name = short_names.get(provider, provider)
+        self._stt_btn.setText(f"STT: {name} ▾")
+        for key, act in self._stt_actions.items():
+            base_label = self._stt_menu_labels[key]
+            if available_keys is not None and not available_keys.get(key, True):
+                act.setText(f"{base_label}  [chưa có key]")
+            else:
+                act.setText(base_label)
+            act.setChecked(key == provider)
 
     def set_cost_text(
         self,

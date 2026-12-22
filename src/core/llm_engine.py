@@ -55,20 +55,68 @@ TRIVIAL_FILLERS = frozenset(
 LOCAL_PHRASE_TRANSLATIONS: dict[str, str] = {
     "okay": "OK",
     "ok": "OK",
+    "okay fine": "OK, được thôi",
+    "ok fine": "OK, được thôi",
+    "fine": "Được thôi",
     "got it": "Hiểu rồi",
+    "i got it": "Mình hiểu rồi",
     "sure": "Được",
+    "of course": "Tất nhiên rồi",
     "yeah": "Ừ",
     "yes": "Ừ",
     "yep": "Ừ",
+    "yup": "Ừ",
+    "no": "Không",
+    "nope": "Không",
     "right": "Đúng rồi",
+    "that's right": "Đúng rồi",
+    "exactly": "Chính xác",
+    "correct": "Đúng rồi",
+    "true": "Đúng vậy",
     "alright": "Được rồi",
     "all right": "Được rồi",
+    "sounds good": "Nghe ổn đấy",
+    "makes sense": "Hợp lý",
+    "that makes sense": "Hợp lý đấy",
+    "fair enough": "Cũng hợp lý",
+    "good point": "Ý hay đấy",
+    "good question": "Câu hỏi hay đấy",
     "thank you": "Cảm ơn",
     "thanks": "Cảm ơn",
+    "thank you so much": "Cảm ơn nhiều nhé",
+    "thanks a lot": "Cảm ơn nhiều",
+    "you're welcome": "Không có gì",
     "no problem": "Không vấn đề gì",
+    "no worries": "Không sao đâu",
+    "my bad": "Lỗi mình",
+    "sorry": "Xin lỗi",
+    "excuse me": "Xin lỗi",
+    "one second": "Chờ một chút",
+    "one moment": "Chờ một chút",
+    "hold on": "Chờ chút nhé",
+    "just a second": "Chờ một giây nhé",
+    "just a moment": "Chờ một chút nhé",
+    "go ahead": "Cứ tiếp tục đi",
+    "please go ahead": "Mời bạn tiếp tục",
+    "hello": "Xin chào",
+    "hi": "Chào bạn",
+    "hey": "Chào bạn",
+    "good morning": "Chào buổi sáng",
+    "good afternoon": "Chào buổi chiều",
+    "good evening": "Chào buổi tối",
+    "bye": "Tạm biệt",
+    "goodbye": "Tạm biệt",
+    "see you": "Hẹn gặp lại",
+    "see you later": "Hẹn gặp lại sau nhé",
 }
 
 _CLAUSE_SPLIT_RE = re.compile(r"[.?!,;]+")
+_TRANSLATION_PREFIX_RE = re.compile(r"^\s*(?:VI|Vi|vi|Vietnamese|->)\s*:?\s+")
+
+
+def _strip_translation_prefix(text: str) -> str:
+    """Remove accidental 'VI:' / '->' label prefix echoed by fast LLM models."""
+    return _TRANSLATION_PREFIX_RE.sub("", text, count=1)
 
 
 def is_trivial_filler(text: str) -> bool:
@@ -157,6 +205,9 @@ class DualLLMEngine:
         self._thinking_disabled_by_model: dict[str, bool] = {}
         # A2: Runtime-toggleable advisor thinking level ("low" | "minimal")
         self._advisor_thinking_level: ThinkingLevelName = settings.llm.advisor_thinking_level
+        # Cached translator system prompt (rebuilt only when glossary changes)
+        self._translator_prompt_key: tuple[str, ...] | None = None
+        self._translator_prompt_cached: str = ""
 
     @property
     def context_loader(self) -> ContextLoader:
@@ -300,6 +351,14 @@ class DualLLMEngine:
 
         return "".join(parts).strip(), ttft_ms, total_ms, thoughts_tok
 
+    def _get_translator_system_instruction(self) -> str:
+        glossary = self._context_loader.context.glossary_terms
+        key = tuple(glossary)
+        if key != self._translator_prompt_key:
+            self._translator_prompt_cached = build_translator_prompt(glossary)
+            self._translator_prompt_key = key
+        return self._translator_prompt_cached
+
     def _build_translation_request(self, cleaned: str) -> tuple[str, types.GenerateContentConfig]:
         """Always include last THEM utterance (max 25 words) as [PREV] context (T2)."""
         recent_them = self._transcript_buffer.get_recent_by_speaker("THEM", limit=2)
@@ -311,7 +370,7 @@ class DualLLMEngine:
             user_prompt = f"[NOW] {cleaned}"
 
         model = self._settings.llm.translator_model
-        system_instruction = build_translator_prompt(self._context_loader.context.glossary_terms)
+        system_instruction = self._get_translator_system_instruction()
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             temperature=0.1,
@@ -352,9 +411,15 @@ class DualLLMEngine:
         user_prompt, config = self._build_translation_request(cleaned)
         pending_chunks: list[str] = []
         started = False
+        first_chunk_checked = False
 
         async def _emit_ordered(chunk_text: str) -> None:
-            nonlocal started
+            nonlocal started, first_chunk_checked
+            if not first_chunk_checked:
+                chunk_text = _strip_translation_prefix(chunk_text)
+                if not chunk_text:
+                    return
+                first_chunk_checked = True
             if prev_done is not None and not prev_done.is_set():
                 pending_chunks.append(chunk_text)
                 return
@@ -408,15 +473,15 @@ class DualLLMEngine:
         sections: list[str] = []
         if earlier_context:
             sections.append(
-                f"[BỐI CẢNH TRƯỚC ĐÓ (trong {self._settings.llm.transcript_window_sec}s gần nhất)]:\n"
+                f"[CONTEXT (last {self._settings.llm.transcript_window_sec}s)]:\n"
                 f"{earlier_context}"
             )
         if latest_focus:
-            sections.append(f"[PHÁT NGÔN MỚI NHẤT CẦN TRẢ LỜI]:\n{latest_focus}")
+            sections.append(f"[LATEST]:\n{latest_focus}")
         cleaned_hint = " ".join(user_hint.split()).strip()
         if cleaned_hint:
-            sections.append(f"[Ý ĐỊNH TRẢ LỜI CỦA TÔI]:\n{cleaned_hint}")
-        sections.append("Hãy đề xuất 2 phương án trả lời tiếng Anh tự nhiên để tôi nói ngay bây giờ.")
+            sections.append(f"[MY INTENT]:\n{cleaned_hint}")
+        sections.append("Suggest 2 natural spoken English replies now.")
         return "\n\n".join(sections)
 
     async def generate_suggestions(
@@ -484,7 +549,7 @@ class DualLLMEngine:
                         types.Part.from_text(text=query_prompt),
                     ]
                 else:
-                    contents = f"=== CHƯA NẠP TÀI LIỆU DỰ ÁN NÀO ===\n\n{query_prompt}"
+                    contents = f"=== NO PROJECT DOCS LOADED ===\n\n{query_prompt}"
 
             result, ttft_ms, total_ms, thoughts_tok = await self._stream_with_fallback(
                 kind="advisor",

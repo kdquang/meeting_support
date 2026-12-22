@@ -1,6 +1,6 @@
-# Cập nhật họp mẫu (Copy thành context/today_update.md trước mỗi buổi họp)
-- Dự án: Data Pipeline Migration (Postgres -> BigQuery)
-- Vai trò của tôi: Data Engineer phụ trách luồng ETL
-- Đã xong: Ingestion từ Postgres sang BigQuery (chạy ổn định 3 ngày, 0 lỗi).
-- Đang làm: Tối ưu query bước Transform (giảm thời gian chạy từ 45p xuống ~15p), dự kiến xong thứ 5.
-- Blocker: Đang chờ team Infra cấp quyền IAM cho Airflow DAG chạy backfill trên production.
+# Daily Meeting Context (copy to context/today_update.md before each meeting; write in concise English for optimal tokens)
+- Project: Data Pipeline Migration (Postgres -> BigQuery)
+- My role: Data Engineer owning the ETL pipeline
+- Done: Postgres -> BigQuery ingestion (stable for 3 days, 0 errors).
+- In progress: Transform query optimization (cutting runtime from 45m to ~15m), ETA Thursday.
+- Blocker: Waiting on Infra team for IAM permissions to run Airflow DAG backfill on prod.

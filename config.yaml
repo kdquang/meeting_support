@@ -17,10 +17,13 @@ audio:
   windows_device_keyword: ""      # Để trống = tự động thu loa/tai nghe mặc định qua Windows WASAPI Loopback
 
 stt:
-  provider: "deepgram"            # "deepgram" | "assemblyai" | "auto"
-  fallback_provider: "assemblyai" # Tự chuyển sang AssemblyAI nếu Deepgram lỗi 401/402/403 hoặc thiếu key ("none" để tắt)
+  provider: "assemblyai"          # "assemblyai" | "speechmatics" | "deepgram" | "auto" (chuyển nhanh được trên UI)
+  fallback_provider: "speechmatics" # Tự chuyển sang nguồn dự phòng nếu nguồn chính lỗi 401/402/403 hoặc thiếu key ("none" để tắt)
   model: "nova-3"
   assemblyai_model: ""            # Để trống = mặc định Universal-Streaming v3 của AssemblyAI
+  speechmatics_endpoint: "wss://global.rt.speechmatics.com/v2/"
+  speechmatics_operating_point: "enhanced" # "enhanced" (chính xác cao với accent) | "standard"
+  speechmatics_max_delay: 1.6     # Độ trễ chốt câu (0.7–4.0s); 1.6s tránh dấu chấm giả khi ngập ngừng
   language: "en"                  # Giữ "en" để tiết kiệm hơn "multi"
   use_keyterms: true              # D2: Bật/tắt keyterm từ context/glossary.txt
   endpointing_ms: 200             # Chốt nhịp nói nhanh hơn để tránh Deepgram gom 8-10s mới nhả is_final
@@ -45,6 +48,8 @@ budget:
   deepgram_daily_hard_usd: 2.00
   assemblyai_daily_soft_usd: 1.50
   assemblyai_daily_hard_usd: 2.00
+  speechmatics_daily_soft_usd: 1.50
+  speechmatics_daily_hard_usd: 2.00
   gemini_monthly_soft_usd: 2.50
   gemini_monthly_hard_usd: 3.00
   max_session_minutes: 120
@@ -53,6 +58,7 @@ pricing:                          # USD (bảo thủ, chỉnh khi nhà cung cấ
   deepgram_per_min: 0.0077
   deepgram_keyterm_per_min: 0.0013
   assemblyai_per_min: 0.0025      # $0.15/giờ Universal-Streaming v3
+  speechmatics_per_min: 0.0067    # ~$0.40/giờ Realtime Enhanced
   gemini_input_per_m: 0.30
   gemini_output_per_m: 2.50       # Đã gồm thinking tokens
   gemini_cache_read_per_m: 0.03

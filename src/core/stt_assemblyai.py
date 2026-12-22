@@ -45,23 +45,116 @@ TARGET_FRAME_BYTES_16K_MONO = 2560   # 80ms (2x 40ms capturer chunks)
 SILENCE_FRAME_80MS = b"\x00" * TARGET_FRAME_BYTES_16K_MONO
 IDLE_SILENCE_INJECT_SEC = 1.6        # Feed synthetic 80ms silence on WASAPI idle so turn closes naturally
 
-# Progressive streaming & endpointing tuning
-UNFORMATTED_FALLBACK_SEC = 0.25      # Max wait for formatted Turn duplicate before flushing
-STALE_TAIL_FLUSH_SEC = 1.2           # Snappy flush for carried-over trailing fragment
-DEFAULT_MAX_TURN_SILENCE_MS = 600    # Crisp natural turn closing
+# Progressive streaming & endpointing tuning (balanced against mid-phrase chops & run-on clumps)
+UNFORMATTED_FALLBACK_SEC = 0.30      # Max wait for formatted Turn duplicate before flushing
+STALE_TAIL_FLUSH_SEC = 2.0           # Hold short trailing fragments long enough for hesitant speakers
+DEFAULT_MAX_TURN_SILENCE_MS = 850    # Avoid cutting turns on brief thinking pauses ("uh", "reaction")
 PROGRESSIVE_MIN_WORDS_PUNCT = 4      # Flush immediately at . ? ! inside live turn
-PROGRESSIVE_MIN_WORDS_GAP = 8        # Min finalized words before splitting at acoustic micro-pause
-PROGRESSIVE_GAP_MS = 180             # Millisecond silence gap between consecutive finalized words
-PROGRESSIVE_MIN_WORDS_CLAUSE = 13    # Split at comma/semicolon if no sentence end
-PROGRESSIVE_HARD_CAP_WORDS = 18      # Hard cap for pause-less continuous speech
+PROGRESSIVE_MIN_WORDS_GAP = 12       # Min finalized words before splitting at acoustic pause
+PROGRESSIVE_GAP_MS = 360             # Millisecond silence gap required for mid-turn acoustic split
+PROGRESSIVE_MIN_WORDS_CLAUSE = 14    # Split at comma/semicolon if no sentence end
+PROGRESSIVE_HARD_CAP_WORDS = 22      # Hard cap for pause-less continuous speech
+LONG_SENTENCE_SPLIT_WORDS = 22       # Split run-on formatted sentences at a natural clause break
+MIN_CLAUSE_SPLIT_SIDE_WORDS = 8      # Keep both halves meaningful when splitting long sentences
 MAX_KEYTERMS = 50
+
+# Never cut a progressive/clause chunk right after a hanging preposition, article, conjunction, or filler
+_DANGLING_TAIL_WORDS = frozenset(
+    {
+        "a", "an", "the",
+        "to", "of", "in", "on", "at", "for", "with", "from", "by", "about", "into", "onto", "per",
+        "that", "which", "who", "whom", "whose", "where", "when", "while", "if", "unless", "until",
+        "because", "since", "as", "than", "whether",
+        "and", "or", "but", "so", "nor", "yet",
+        "just", "only", "also", "very", "really", "actually", "basically", "like",
+        "uh", "um", "uhh", "umm", "er", "erm", "hmm",
+        "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "can", "could", "will", "would", "should", "may", "might", "must",
+        "do", "does", "did", "not",
+        "my", "your", "his", "her", "its", "our", "their", "this", "these", "those",
+        "i", "we", "you", "they", "he", "she", "it",
+    }
+)
+
+
+def is_dangling_end_word(word: str) -> bool:
+    """Return True if a word should not terminate a split phrase (e.g. 'to', 'the', 'uh', 'which')."""
+    raw = word.strip()
+    if not raw:
+        return True
+    # Punctuation-terminated words (. ? ! , ; :) are explicit phrase boundaries unless pure filler
+    norm = raw.lower().strip(".,!?;:\"'()[]{}…—– ")
+    if not norm:
+        return True
+    if raw[-1] in ".?!":
+        return False
+    return norm in _DANGLING_TAIL_WORDS
+
+
+def _adjust_cut_avoiding_dangling(
+    words_text: list[str],
+    proposed_cut: int,
+    min_cut: int,
+) -> int:
+    """Walk proposed_cut backwards up to 4 words if it ends on a dangling word; return 0 if unsafe."""
+    cut = min(proposed_cut, len(words_text))
+    if cut < min_cut:
+        return 0
+    if not is_dangling_end_word(words_text[cut - 1]):
+        return cut
+    lower_bound = max(min_cut, cut - 4)
+    for cand in range(cut - 1, lower_bound - 1, -1):
+        if not is_dangling_end_word(words_text[cand - 1]):
+            return cand
+    return 0
+
+
+def _split_long_sentence(sentence: str) -> list[str]:
+    """Break a long run-on sentence (>=22 words) at natural clause boundaries."""
+    words = sentence.split()
+    if len(words) < LONG_SENTENCE_SPLIT_WORDS:
+        return [sentence]
+
+    results: list[str] = []
+    remaining = sentence
+    while len(remaining.split()) >= LONG_SENTENCE_SPLIT_WORDS:
+        rem_words = remaining.split()
+        target_mid = len(rem_words) // 2
+
+        best_pos = -1
+        best_dist = 10**9
+        for m in _CLAUSE_BREAK_RE.finditer(remaining):
+            left = remaining[: m.end()].strip()
+            right = remaining[m.end() :].strip()
+            left_words = left.split()
+            right_words = right.split()
+            if (
+                len(left_words) >= MIN_CLAUSE_SPLIT_SIDE_WORDS
+                and len(right_words) >= MIN_CLAUSE_SPLIT_SIDE_WORDS
+                and not is_dangling_end_word(left_words[-1])
+            ):
+                dist = abs(len(left_words) - target_mid)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_pos = m.end()
+
+        if best_pos > 0:
+            results.append(remaining[:best_pos].strip())
+            remaining = remaining[best_pos:].strip()
+        else:
+            break
+
+    if remaining:
+        results.append(remaining)
+    return results
 
 
 def split_into_sentences(text: str, min_words_standalone: int = 4) -> list[str]:
-    """Split a multi-sentence finalized block into crisp subtitle sentences.
+    """Split a multi-sentence finalized block into balanced, scannable subtitle sentences.
 
-    Merges very short sentences (<=3 words like 'Right.' or 'Got it.') with a neighbor
-    so subtitles stay scannable without spamming 1-word lines.
+    - Breaks long run-on sentences (>=22 words) at natural comma/clause boundaries.
+    - Merges tiny trailing stubs (<4 words) only when the previous sentence is short (<14 words),
+      preventing 'Okay.' from bloating an already-long 25-word sentence.
     """
     cleaned = " ".join(text.split()).strip()
     if not cleaned:
@@ -72,11 +165,11 @@ def split_into_sentences(text: str, min_words_standalone: int = 4) -> list[str]:
     for m in _SENTENCE_END_RE.finditer(cleaned):
         seg = cleaned[start : m.end()].strip()
         if seg:
-            raw_sentences.append(seg)
+            raw_sentences.extend(_split_long_sentence(seg))
         start = m.end()
     rem = cleaned[start:].strip()
     if rem:
-        raw_sentences.append(rem)
+        raw_sentences.extend(_split_long_sentence(rem))
 
     if len(raw_sentences) <= 1:
         return raw_sentences
@@ -87,15 +180,18 @@ def split_into_sentences(text: str, min_words_standalone: int = 4) -> list[str]:
         candidate = f"{carry_short} {sent}".strip() if carry_short else sent
         carry_short = ""
         if len(candidate.split()) < min_words_standalone:
-            if merged:
+            if merged and len(merged[-1].split()) < 14:
                 merged[-1] = f"{merged[-1]} {candidate}"
+            elif merged:
+                # Keep short ack separate rather than bloating a long sentence
+                merged.append(candidate)
             else:
                 carry_short = candidate
         else:
             merged.append(candidate)
 
     if carry_short:
-        if merged:
+        if merged and len(merged[-1].split()) < 14:
             merged[-1] = f"{merged[-1]} {carry_short}"
         else:
             merged.append(carry_short)
@@ -109,8 +205,8 @@ def extract_progressive_chunks(
     """Extract finalized sentence/phrase chunks from a live AssemblyAI Turn without ForceEndpoint.
 
     Uses contiguous `word_is_final=True` words plus millisecond timestamps (`start`/`end`) to
-    detect natural sentence endings or acoustic micro-pauses (>=180ms) while the speaker is
-    still talking — achieving Deepgram-like low-latency streaming on continuous monologues.
+    detect natural sentence endings or meaningful acoustic pauses (>=360ms) while avoiding
+    dangling cuts after prepositions/articles/conjunctions/fillers.
     """
     if not words or consumed_count >= len(words):
         return [], min(consumed_count, len(words))
@@ -130,53 +226,66 @@ def extract_progressive_chunks(
         if n < PROGRESSIVE_MIN_WORDS_PUNCT:
             break
 
+        words_text = [(w.get("text") or "").strip() for w in final_slice]
         cut_len = 0
 
         # 1. Cut cleanly at sentence-ending punctuation (. ? !) inside finalized words
         for i in range(n - 1, PROGRESSIVE_MIN_WORDS_PUNCT - 1, -1):
-            w_text = (final_slice[i].get("text") or "").strip()
+            w_text = words_text[i]
             if w_text and _SENTENCE_END_RE.search(w_text):
                 cut_len = i + 1
                 break
 
-        # 2. Cut at first natural acoustic micro-pause (>=180ms gap) after >=8 words
+        # 2. Cut at first meaningful acoustic pause (>=360ms gap) after >=12 words, avoiding dangling ends
         if cut_len == 0 and n >= PROGRESSIVE_MIN_WORDS_GAP + 1:
             for i in range(PROGRESSIVE_MIN_WORDS_GAP, n):
                 prev_end = final_slice[i - 1].get("end")
                 curr_start = final_slice[i].get("start")
                 if prev_end is not None and curr_start is not None:
                     if (int(curr_start) - int(prev_end)) >= PROGRESSIVE_GAP_MS:
-                        cut_len = i
+                        safe_cut = _adjust_cut_avoiding_dangling(
+                            words_text, i, min_cut=MIN_CLAUSE_SPLIT_SIDE_WORDS
+                        )
+                        if safe_cut > 0:
+                            cut_len = safe_cut
+                            break
+
+        # 3. Cut at clause break (comma/semicolon) if >=14 words, avoiding dangling ends
+        if cut_len == 0 and n >= PROGRESSIVE_MIN_WORDS_CLAUSE:
+            for i in range(n - 1, MIN_CLAUSE_SPLIT_SIDE_WORDS - 1, -1):
+                w_text = words_text[i]
+                if w_text and _CLAUSE_BREAK_RE.search(w_text):
+                    if not is_dangling_end_word(w_text):
+                        cut_len = i + 1
                         break
 
-        # 3. Cut at clause break (comma/semicolon) if >=13 words
-        if cut_len == 0 and n >= PROGRESSIVE_MIN_WORDS_CLAUSE:
-            for i in range(n - 1, PROGRESSIVE_MIN_WORDS_GAP - 1, -1):
-                w_text = (final_slice[i].get("text") or "").strip()
-                if w_text and _CLAUSE_BREAK_RE.search(w_text):
-                    cut_len = i + 1
-                    break
-
-        # 4. Hard cap for pause-less continuous speech: pick widest acoustic breath gap in [8..18]
+        # 4. Hard cap for pause-less continuous speech: pick widest breath gap in [10..22] avoiding dangling ends
         if cut_len == 0 and n >= PROGRESSIVE_HARD_CAP_WORDS:
-            best_i = 15
+            best_i = 0
             best_gap = -1
-            for i in range(PROGRESSIVE_MIN_WORDS_GAP, min(n, PROGRESSIVE_HARD_CAP_WORDS)):
+            for i in range(10, min(n, PROGRESSIVE_HARD_CAP_WORDS)):
+                if is_dangling_end_word(words_text[i - 1]):
+                    continue
                 prev_end = final_slice[i - 1].get("end")
                 curr_start = final_slice[i].get("start")
-                if prev_end is not None and curr_start is not None:
-                    gap = int(curr_start) - int(prev_end)
-                    if gap > best_gap:
-                        best_gap = gap
-                        best_i = i
+                gap = (
+                    (int(curr_start) - int(prev_end))
+                    if (prev_end is not None and curr_start is not None)
+                    else 0
+                )
+                if gap > best_gap:
+                    best_gap = gap
+                    best_i = i
+            if best_i <= 0:
+                best_i = _adjust_cut_avoiding_dangling(
+                    words_text, min(n, PROGRESSIVE_HARD_CAP_WORDS), min_cut=MIN_CLAUSE_SPLIT_SIDE_WORDS
+                ) or min(18, n)
             cut_len = best_i
 
         if cut_len <= 0:
             break
 
-        chunk_text = " ".join(
-            (w.get("text") or "").strip() for w in final_slice[:cut_len] if (w.get("text") or "").strip()
-        ).strip()
+        chunk_text = " ".join(w for w in words_text[:cut_len] if w).strip()
         idx += cut_len
         if chunk_text:
             emitted.append(chunk_text)
@@ -543,9 +652,11 @@ class AssemblyAISTTClient:
                 from_finalize=False,
             )
 
-            # On end_of_turn, if unpunctuated >= 4 words (normal completed thought), flush immediately
-            # instead of stalling for stale_tail timer; only hold short <=3-word stubs ('Not only').
-            if not ready and word_count >= 4:
+            # On end_of_turn, flush unpunctuated completed thoughts (>= 5 words and not ending on a
+            # dangling preposition/article/conjunction); hold short or hanging stubs in carry_tail so
+            # hesitant speech ("In which", "...related to the") merges cleanly with the next turn.
+            full_words = full_text.split()
+            if not ready and word_count >= 5 and not is_dangling_end_word(full_words[-1]):
                 ready = full_text
                 remaining = []
 
