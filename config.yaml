@@ -32,16 +32,27 @@ stt:
 
 llm:
   translator_model: "gemini-3.5-flash-lite"
-  advisor_model: "gemini-3.5-flash-lite"
+  advisor_model: "gemini-3.8-flash" # Mặc định Flash cân bằng thông minh & tốc độ (chuyển Lite/Flash/Pro ngay trên UI)
+  advisor_models:
+    lite: "gemini-3.5-flash-lite"
+    flash: "gemini-3.8-flash"
+    pro: "gemini-2.5-pro"
   advisor_thinking_level: "low"   # A2: "low" hoặc "minimal" (chuyển nhanh bằng nút Think trên UI)
   transcript_window_sec: 90       # Recent meeting seconds sent on /suggest
+  memory_compact_min_words: 250   # Append-only rolling summary threshold (~2.5-4 min of speech)
+  memory_compact_interval_sec: 240
+  today_log_max_days: 14          # Keep last 14 dated sections (## YYYY-MM-DD) from today_update.md
   cache_ttl_sec: 2700             # A1: 45 phút, tự gia hạn khi dùng Gợi ý
   cache_min_chars: 8500           # ~2,048 tokens minimum for explicit Gemini Context Caching
   context_dir: "context"
+  default_project: ""             # Để trống = Default (context/); hoặc ghi tên thư mục trong context/projects/
 
 transcript:
   output_dir: "transcripts"       # Thư mục lưu file meeting_YYYY-MM-DD_HH-MM-SS.md khi bấm nút Save
-  auto_save_on_exit: true         # Tự động lưu khi đóng app nếu có câu mới chưa được Save
+  auto_save_on_exit: true         # Tự động lưu transcript khi đóng app nếu có câu mới chưa được Save
+  auto_log_on_exit: true          # Tự động tóm tắt & nối vào today_update.md khi đóng app nếu quên bấm Log
+  auto_log_min_utterances: 8      # Chỉ auto-log khi có >= 8 câu mới chưa log (tránh log rác khi mở test)
+  auto_log_timeout_sec: 8.0       # Giới hạn thời gian chờ auto-log khi thoát app
 
 budget:
   deepgram_daily_soft_usd: 1.50
@@ -60,6 +71,10 @@ pricing:                          # USD (bảo thủ, chỉnh khi nhà cung cấ
   assemblyai_per_min: 0.0025      # $0.15/giờ Universal-Streaming v3
   speechmatics_per_min: 0.0067    # ~$0.40/giờ Realtime Enhanced
   gemini_input_per_m: 0.30
-  gemini_output_per_m: 2.50       # Đã gồm thinking tokens
+  gemini_output_per_m: 2.50       # Flash-Lite (đã gồm thinking tokens)
+  gemini_flash_input_per_m: 0.75
+  gemini_flash_output_per_m: 3.75 # Flash tiêu chuẩn (Advisor mặc định)
+  gemini_pro_input_per_m: 2.00
+  gemini_pro_output_per_m: 12.00  # Pro (suy luận sâu)
   gemini_cache_read_per_m: 0.03
   gemini_cache_storage_per_m_hour: 1.00

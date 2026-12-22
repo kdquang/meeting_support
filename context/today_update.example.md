@@ -1,6 +1,11 @@
-# Daily Meeting Context (copy to context/today_update.md before each meeting; write in concise English for optimal tokens)
+# Project & Role (kept at top of context; edit in concise English for optimal tokens)
 - Project: Data Pipeline Migration (Postgres -> BigQuery)
 - My role: Data Engineer owning the ETL pipeline
-- Done: Postgres -> BigQuery ingestion (stable for 3 days, 0 errors).
-- In progress: Transform query optimization (cutting runtime from 45m to ~15m), ETA Thursday.
-- Blocker: Waiting on Infra team for IAM permissions to run Airflow DAG backfill on prod.
+
+## 2026-12-21
+- Done: Postgres -> BigQuery ingestion stable for 3 days (0 errors).
+- Blocker: Requested Infra IAM permissions for prod Airflow DAG backfill.
+
+## 2026-12-22
+- In progress: Transform query optimization (45m -> ~15m), ETA Thursday.
+- Blocker: Waiting on Infra IAM approval for prod backfill.

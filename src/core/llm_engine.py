@@ -14,7 +14,13 @@ from google.genai import types
 
 from src.config import Settings
 from src.core.context_loader import ContextLoader
-from src.core.prompts import build_advisor_system_prompt, build_translator_prompt
+from src.core.meeting_memory import MeetingMemoryManager, parse_summary_bullets
+from src.core.prompts import (
+    build_advisor_system_prompt,
+    build_meeting_log_prompt,
+    build_memory_compactor_prompt,
+    build_translator_prompt,
+)
 from src.core.transcript_buffer import TranscriptBuffer
 from src.core.usage_tracker import UsageTracker
 
@@ -24,6 +30,8 @@ TextChunkCallback = Callable[[str], Awaitable[None] | None]
 StartLineCallback = Callable[[], Awaitable[None] | None]
 MetaCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 ThinkingLevelName = Literal["minimal", "low"]
+AdvisorTierName = Literal["lite", "flash", "pro"]
+ADVISOR_TIERS: tuple[AdvisorTierName, ...] = ("lite", "flash", "pro")
 
 
 def _afc_disabled_config() -> Any:
@@ -187,6 +195,7 @@ class DualLLMEngine:
         transcript_buffer: TranscriptBuffer,
         client: genai.Client | None = None,
         usage_tracker: UsageTracker | None = None,
+        meeting_memory: MeetingMemoryManager | None = None,
         max_concurrent_translations: int = 3,
     ) -> None:
         if client is None and not settings.gemini_api_key:
@@ -195,6 +204,7 @@ class DualLLMEngine:
         self._client = client or genai.Client(api_key=settings.gemini_api_key)
         self._transcript_buffer = transcript_buffer
         self._usage_tracker = usage_tracker
+        self._meeting_memory = meeting_memory
         self._context_loader = ContextLoader(settings, self._client, usage_tracker=usage_tracker)
 
         self._translate_sem = asyncio.Semaphore(max_concurrent_translations)
@@ -205,9 +215,23 @@ class DualLLMEngine:
         self._thinking_disabled_by_model: dict[str, bool] = {}
         # A2: Runtime-toggleable advisor thinking level ("low" | "minimal")
         self._advisor_thinking_level: ThinkingLevelName = settings.llm.advisor_thinking_level
+        # Runtime-selectable advisor model tier ("lite" | "flash" | "pro")
+        self._advisor_tier: AdvisorTierName = self._detect_advisor_tier(settings.llm.advisor_model)
         # Cached translator system prompt (rebuilt only when glossary changes)
         self._translator_prompt_key: tuple[str, ...] | None = None
         self._translator_prompt_cached: str = ""
+
+    def _detect_advisor_tier(self, model_name: str) -> AdvisorTierName:
+        presets = self._settings.llm.advisor_models
+        for tier in ADVISOR_TIERS:
+            if presets.get(tier) == model_name:
+                return tier
+        low = (model_name or "").lower()
+        if "pro" in low:
+            return "pro"
+        if "lite" in low:
+            return "lite"
+        return "flash"
 
     @property
     def context_loader(self) -> ContextLoader:
@@ -216,6 +240,28 @@ class DualLLMEngine:
     @property
     def advisor_thinking_level(self) -> ThinkingLevelName:
         return self._advisor_thinking_level
+
+    @property
+    def advisor_tier(self) -> AdvisorTierName:
+        return self._advisor_tier
+
+    @property
+    def advisor_model(self) -> str:
+        return self._settings.llm.advisor_model
+
+    async def set_advisor_tier(self, tier: AdvisorTierName) -> str:
+        """Switch Advisor model tier live ('lite' | 'flash' | 'pro') and invalidate mismatched cache."""
+        if tier not in ADVISOR_TIERS:
+            raise ValueError(f"Unsupported advisor tier: {tier}")
+        target_model = self._settings.llm.advisor_models.get(tier) or self._settings.llm.advisor_model
+        if target_model == self._settings.llm.advisor_model and self._advisor_tier == tier:
+            return target_model
+        async with self._suggest_lock:
+            self._advisor_tier = tier
+            self._settings.llm.advisor_model = target_model
+            await self._context_loader.invalidate_cache()
+        logger.info("Advisor model tier switched -> %s (%s)", tier, target_model)
+        return target_model
 
     def set_advisor_thinking_level(self, level: ThinkingLevelName) -> None:
         self._advisor_thinking_level = level
@@ -272,7 +318,10 @@ class DualLLMEngine:
         if self._thinking_disabled_by_model.get(model, False):
             return None
         if "2.5" in model:
-            budget = 0 if level == "minimal" else 512
+            if "pro" in model.lower():
+                budget = 128 if level == "minimal" else 1024
+            else:
+                budget = 0 if level == "minimal" else 512
             return types.ThinkingConfig(thinking_budget=budget)
         lvl_enum = (
             types.ThinkingLevel.MINIMAL if level == "minimal" else types.ThinkingLevel.LOW
@@ -347,6 +396,7 @@ class DualLLMEngine:
                     cached_tokens=cached_tok,
                     output_tokens=out_tok,
                     thoughts_tokens=thoughts_tok,
+                    model=model,
                 )
 
         return "".join(parts).strip(), ttft_ms, total_ms, thoughts_tok
@@ -469,8 +519,11 @@ class DualLLMEngine:
         earlier_context: str,
         latest_focus: str,
         user_hint: str = "",
+        meeting_memory: str = "",
     ) -> str:
         sections: list[str] = []
+        if meeting_memory:
+            sections.append(f"[MEETING MEMORY (earlier in this meeting)]:\n{meeting_memory}")
         if earlier_context:
             sections.append(
                 f"[CONTEXT (last {self._settings.llm.transcript_window_sec}s)]:\n"
@@ -483,6 +536,51 @@ class DualLLMEngine:
             sections.append(f"[MY INTENT]:\n{cleaned_hint}")
         sections.append("Suggest 2 natural spoken English replies now.")
         return "\n\n".join(sections)
+
+    async def compact_meeting_segment(self, segment_text: str) -> str:
+        """Compact an aged-out meeting segment into 2-4 concise English bullets using Flash-Lite."""
+        model = self._settings.llm.translator_model
+        config = types.GenerateContentConfig(
+            system_instruction=build_memory_compactor_prompt(),
+            temperature=0.1,
+            max_output_tokens=180,
+            thinking_config=self._thinking_config_for(model, level="minimal"),
+            automatic_function_calling=_afc_disabled_config(),
+        )
+        text, _ttft, _total, _thoughts = await self._stream_with_fallback(
+            kind="translate",
+            model=model,
+            contents=segment_text,
+            config=config,
+            on_chunk=None,
+        )
+        return text
+
+    async def summarize_meeting_for_log(self, transcript_text: str) -> list[str]:
+        """Summarize the full meeting transcript into 3-6 concise English bullets for today_update.md."""
+        cleaned = transcript_text.strip()
+        if not cleaned:
+            return []
+        model = (
+            self._settings.llm.advisor_models.get("flash")
+            or self._settings.llm.advisor_model
+            or self._settings.llm.translator_model
+        )
+        config = types.GenerateContentConfig(
+            system_instruction=build_meeting_log_prompt(),
+            temperature=0.15,
+            max_output_tokens=360,
+            thinking_config=self._thinking_config_for(model, level="minimal"),
+            automatic_function_calling=_afc_disabled_config(),
+        )
+        text, _ttft, _total, _thoughts = await self._stream_with_fallback(
+            kind="advisor",
+            model=model,
+            contents=cleaned,
+            config=config,
+            on_chunk=None,
+        )
+        return parse_summary_bullets(text, max_items=6)
 
     async def generate_suggestions(
         self,
@@ -518,10 +616,16 @@ class DualLLMEngine:
             model = self._settings.llm.advisor_model
             thinking_cfg = self._thinking_config_for(model, level=self._advisor_thinking_level)
 
+            memory_block = (
+                self._meeting_memory.format_for_advisor()
+                if self._meeting_memory is not None
+                else ""
+            )
             query_prompt = self._build_advisor_query_prompt(
                 earlier_context=earlier_ctx,
                 latest_focus=latest_focus,
                 user_hint=cleaned_hint,
+                meeting_memory=memory_block,
             )
 
             afc_cfg = _afc_disabled_config()
@@ -574,6 +678,11 @@ class DualLLMEngine:
                         "ttft_ms": ttft_ms,
                         "total_ms": total_ms,
                         "level": self._advisor_thinking_level,
+                        "tier": self._advisor_tier,
+                        "model": model,
+                        "memory_bullets": (
+                            self._meeting_memory.bullet_count if self._meeting_memory is not None else 0
+                        ),
                         "explicit_cache": bool(cache_name),
                         "thoughts_tokens": thoughts_tok,
                         "reloaded": reloaded,

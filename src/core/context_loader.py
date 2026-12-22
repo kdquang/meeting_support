@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
+import re
 import time
 
 from google import genai
@@ -21,6 +22,113 @@ logger = logging.getLogger(__name__)
 SUPPORTED_EXTENSIONS = {".md", ".txt", ".pdf"}
 CACHE_DISPLAY_NAME = "teams-copilot-meeting-context"
 CACHE_RENEW_THRESHOLD_SEC = 300.0  # Renew if < 5 minutes left
+_DAILY_HEADING_RE = re.compile(
+    r"^##\s+(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}(?:/\d{2,4})?)\b",
+    re.MULTILINE,
+)
+_PROJECT_NAME_INVALID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def sanitize_project_name(raw_name: str) -> str:
+    """Normalize a project profile name into a safe directory name (letters, digits, _, -)."""
+    cleaned = _PROJECT_NAME_INVALID_RE.sub("-", (raw_name or "").strip()).strip("-_")
+    if not cleaned or cleaned in (".", "..") or cleaned.lower() == "default":
+        return ""
+    return cleaned[:48]
+
+
+def list_project_profiles(base_context_dir: Path) -> list[str]:
+    """Return sorted project profile names under `<context_dir>/projects/`."""
+    projects_dir = base_context_dir / "projects"
+    if not projects_dir.exists() or not projects_dir.is_dir():
+        return []
+    names: list[str] = []
+    try:
+        for child in sorted(projects_dir.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                names.append(child.name)
+    except OSError:
+        return []
+    return names
+
+
+def create_project_profile(base_context_dir: Path, raw_name: str) -> tuple[str, Path]:
+    """Create `<context_dir>/projects/<name>/` with docs/, today_update.md, and glossary.txt."""
+    name = sanitize_project_name(raw_name)
+    if not name:
+        raise ValueError("Tên dự án không hợp lệ (chỉ dùng chữ, số, '-' hoặc '_').")
+    proj_dir = base_context_dir / "projects" / name
+    (proj_dir / "docs").mkdir(parents=True, exist_ok=True)
+
+    today_file = proj_dir / "today_update.md"
+    if not today_file.exists():
+        today_file.write_text(
+            f"# Project: {name}\n"
+            f"- Project: {name}\n"
+            "- My role: \n"
+            "- Notes: Write daily updates below under ## YYYY-MM-DD in concise English.\n",
+            encoding="utf-8",
+        )
+
+    glossary_file = proj_dir / "glossary.txt"
+    if not glossary_file.exists():
+        glossary_file.write_text(
+            f"# Project-specific terms for {name} (one per line)\n",
+            encoding="utf-8",
+        )
+    return name, proj_dir
+
+
+def prune_daily_log(content: str, max_days: int = 14) -> str:
+    """Keep preamble + last `max_days` dated sections (`## YYYY-MM-DD` or `## DD/MM`) in today_update.md.
+
+    If the file has no dated `## ` headings, returns the original content unchanged.
+    """
+    text = content.strip()
+    if not text or max_days <= 0:
+        return text
+
+    matches = list(_DAILY_HEADING_RE.finditer(text))
+    if len(matches) <= max_days:
+        return text
+
+    preamble = text[: matches[0].start()].strip()
+    keep_start = matches[-max_days].start()
+    kept_sections = text[keep_start:].strip()
+    if preamble:
+        return f"{preamble}\n\n{kept_sections}"
+    return kept_sections
+
+
+def append_daily_log_entry(
+    file_path: Path,
+    bullets: list[str],
+    date_str: str,
+    meeting_label: str = "",
+) -> Path:
+    """Append concise meeting summary bullets under `## YYYY-MM-DD` in today_update.md."""
+    cleaned_bullets = [b.strip().lstrip("-*• ").strip() for b in bullets if b.strip()]
+    if not cleaned_bullets:
+        raise ValueError("No summary bullets to append.")
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = file_path.read_text(encoding="utf-8", errors="replace").rstrip() if file_path.exists() else ""
+
+    heading = f"## {date_str}"
+    prefix = f"[{meeting_label}] " if meeting_label else ""
+    bullet_block = "\n".join(f"- {prefix}{b}" for b in cleaned_bullets)
+
+    # If the last dated heading in the file is already today's heading, append directly under it
+    matches = list(_DAILY_HEADING_RE.finditer(existing))
+    if matches and existing[matches[-1].start() :].splitlines()[0].strip().startswith(heading):
+        updated = f"{existing}\n{bullet_block}\n"
+    elif existing:
+        updated = f"{existing}\n\n{heading}\n{bullet_block}\n"
+    else:
+        updated = f"{heading}\n{bullet_block}\n"
+
+    file_path.write_text(updated, encoding="utf-8")
+    return file_path
 
 
 @dataclass
@@ -122,7 +230,7 @@ def load_glossary(context_dir: Path) -> list[str]:
     return terms
 
 
-def load_context_documents(context_dir: Path) -> tuple[str, list[str]]:
+def load_context_documents(context_dir: Path, today_log_max_days: int = 14) -> tuple[str, list[str]]:
     """Read docs/* and today_update.md (always placed LAST as highest-priority source)."""
     sections: list[str] = []
     file_names: list[str] = []
@@ -148,12 +256,13 @@ def load_context_documents(context_dir: Path) -> tuple[str, list[str]]:
 
     today_path = context_dir / "today_update.md"
     if today_path.exists() and today_path.is_file():
-        content = _read_document_text(today_path)
+        raw_content = _read_document_text(today_path)
+        content = prune_daily_log(raw_content, max_days=today_log_max_days)
         if content:
             file_names.append("today_update.md")
             sections.append(
                 "=== SOURCE OF TRUTH: today_update.md "
-                "(LATEST UPDATE - HIGHEST PRIORITY ON CONFLICT) ===\n"
+                "(DAILY WORK LOG - HIGHEST PRIORITY; NEWER DATES OVERRIDE OLDER DATES) ===\n"
                 f"{content}"
             )
     else:
@@ -236,7 +345,10 @@ class ContextLoader:
         context_dir = self._settings.context_path
         self._file_mtimes = _snapshot_context_mtimes(context_dir)
         glossary_terms = load_glossary(context_dir)
-        combined_text, file_names = load_context_documents(context_dir)
+        combined_text, file_names = load_context_documents(
+            context_dir,
+            today_log_max_days=self._settings.llm.today_log_max_days,
+        )
 
         self._context = LoadedContext(
             combined_text=combined_text,
@@ -373,9 +485,41 @@ class ContextLoader:
         ctx.cache_created_mono = 0.0
         ctx.cache_expires_mono = 0.0
 
+    async def invalidate_cache(self) -> None:
+        """Drop active Gemini Context Cache (e.g. when switching Advisor model tier) without reloading docs."""
+        if self._bg_cache_task and not self._bg_cache_task.done():
+            self._bg_cache_task.cancel()
+            try:
+                await self._bg_cache_task
+            except asyncio.CancelledError:
+                pass
+        self._bg_cache_task = None
+
+        ctx = self._context
+        cache_name = ctx.cache_name
+        self._record_storage_and_clear_local(ctx)
+        self._cache_attempted = False
+        self._cache_unavailable = False
+        if cache_name:
+            try:
+                await self._client.aio.caches.delete(name=cache_name)
+                logger.info("Invalidated Gemini Context Cache after model switch: %s", cache_name)
+            except Exception as exc:
+                logger.debug("Ignoring cache delete error during model switch: %s", exc)
+
     async def reload(self) -> LoadedContext:
         logger.info("Reloading meeting context from %s...", self._settings.context_path)
         return await self.load(cleanup_orphans=False)
+
+    async def set_project(self, project_name: str) -> LoadedContext:
+        """Switch active project profile ('' for Default) and reload isolated project docs."""
+        self._settings.active_project = project_name.strip()
+        logger.info(
+            "Switching context project -> %s (%s)",
+            self._settings.active_project or "Default",
+            self._settings.context_path,
+        )
+        return await self.reload()
 
     async def cleanup(self) -> None:
         for attr in ("_bg_cache_task", "_bg_orphan_task"):

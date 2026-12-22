@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+from datetime import datetime
 import logging
 import signal
 import sys
@@ -15,7 +17,14 @@ import qasync
 from src.audio.base import AudioChunk, BaseAudioCapturer, SpeakerLabel
 from src.audio.factory import create_speaker_capturer
 from src.config import EnvSecrets, Settings, load_settings
-from src.core.llm_engine import DualLLMEngine
+from src.core.context_loader import (
+    append_daily_log_entry,
+    create_project_profile,
+    list_project_profiles,
+    sanitize_project_name,
+)
+from src.core.llm_engine import ADVISOR_TIERS, AdvisorTierName, DualLLMEngine
+from src.core.meeting_memory import MeetingMemoryManager
 from src.core.stt_factory import (
     ALL_STT_PROVIDERS,
     FailoverSTTClient,
@@ -48,13 +57,26 @@ class TeamsCopilotApp:
         self._overlay = overlay
         self._tray = tray
         self._transcript_buffer = TranscriptBuffer(window_sec=settings.llm.transcript_window_sec)
-        self._recorder = TranscriptRecorder(output_dir=settings.transcript_dir)
+        self._meeting_memory = MeetingMemoryManager(
+            window_sec=settings.llm.transcript_window_sec,
+            min_words=settings.llm.memory_compact_min_words,
+            max_interval_sec=settings.llm.memory_compact_interval_sec,
+        )
+        self._recorder = TranscriptRecorder(
+            output_dir=settings.transcript_dir,
+            project_name=settings.active_project,
+        )
         self._usage = UsageTracker(
             usage_dir=settings.usage_dir,
             pricing=settings.pricing,
             budget=settings.budget,
         )
-        self._llm = DualLLMEngine(settings, self._transcript_buffer, usage_tracker=self._usage)
+        self._llm = DualLLMEngine(
+            settings,
+            self._transcript_buffer,
+            usage_tracker=self._usage,
+            meeting_memory=self._meeting_memory,
+        )
 
         self._capturers: dict[SpeakerLabel, BaseAudioCapturer] = {}
         self._audio_queues: dict[SpeakerLabel, asyncio.Queue[AudioChunk]] = {}
@@ -65,6 +87,8 @@ class TeamsCopilotApp:
         self._mic_lock = asyncio.Lock()
         self._pause_lock = asyncio.Lock()
         self._stt_switch_lock = asyncio.Lock()
+        self._log_lock = asyncio.Lock()
+        self._project_lock = asyncio.Lock()
         self._selected_stt_provider: STTProviderName | None = None
         self._budget_override_active = False
         self._translation_budget_blocked = False
@@ -139,6 +163,11 @@ class TeamsCopilotApp:
             est_tokens=ctx.est_tokens,
         )
         self._overlay.set_thinking_ui(self._llm.advisor_thinking_level)
+        self._overlay.set_advisor_tier_ui(
+            self._llm.advisor_tier,
+            model_map=self._settings.llm.advisor_models,
+        )
+        self._refresh_projects_ui()
         self._overlay.set_mic_ui(False)
         self._refresh_budget_ui()
 
@@ -150,19 +179,41 @@ class TeamsCopilotApp:
         self._overlay.pause_toggled.connect(self.toggle_pause)
         self._overlay.reload_requested.connect(lambda: self._spawn(self.reload_context()))
         self._overlay.save_requested.connect(self.save_transcript)
+        self._overlay.summarize_log_requested.connect(
+            lambda: self._spawn(self.summarize_and_log_meeting())
+        )
         self._overlay.mic_toggled.connect(lambda: self._spawn(self.toggle_mic()))
         self._overlay.thinking_toggled.connect(self.toggle_thinking)
+        self._overlay.advisor_tier_selected.connect(
+            lambda tier: self._spawn(self.switch_advisor_tier(tier))
+        )
+        self._overlay.project_selected.connect(
+            lambda proj: self._spawn(self.switch_project(proj))
+        )
+        self._overlay.project_create_requested.connect(
+            lambda name: self._spawn(self.create_and_switch_project(name))
+        )
         self._overlay.stt_provider_selected.connect(
             lambda provider: self._spawn(self.switch_stt_provider(provider))
         )
 
         if self._tray is not None:
+            self._tray.set_advisor_tier(self._llm.advisor_tier)
             self._tray.toggle_visibility_requested.connect(self._overlay.toggle_visibility)
             self._tray.suggest_requested.connect(self.try_trigger_suggestion)
             self._tray.pause_toggled.connect(self.toggle_pause)
             self._tray.mic_toggled.connect(lambda: self._spawn(self.toggle_mic()))
             self._tray.stt_provider_selected.connect(
                 lambda provider: self._spawn(self.switch_stt_provider(provider))
+            )
+            self._tray.advisor_tier_selected.connect(
+                lambda tier: self._spawn(self.switch_advisor_tier(tier))
+            )
+            self._tray.project_selected.connect(
+                lambda proj: self._spawn(self.switch_project(proj))
+            )
+            self._tray.summarize_log_requested.connect(
+                lambda: self._spawn(self.summarize_and_log_meeting())
             )
             self._tray.save_requested.connect(self.save_transcript)
             self._tray.reload_requested.connect(lambda: self._spawn(self.reload_context()))
@@ -295,9 +346,19 @@ class TeamsCopilotApp:
                 logger.error("Failed switching STT provider to %s: %s", target, exc)
                 self._overlay.set_status(f"Lỗi chuyển {STT_PROVIDER_LABELS[target]}", color="#EF4444")
 
+    async def _maybe_compact_memory(self) -> None:
+        if self._translation_budget_blocked or not self._meeting_memory.should_compact():
+            return
+        added = await self._meeting_memory.compact_if_ready(self._llm.compact_meeting_segment)
+        if added > 0:
+            self._refresh_budget_ui()
+
     async def _handle_utterance(self, text: str, speaker: str) -> None:
         self._transcript_buffer.add(text, speaker=speaker)  # type: ignore[arg-type]
+        self._meeting_memory.add(text, speaker=speaker)  # type: ignore[arg-type]
         self._recorder.record(text, speaker=speaker)  # type: ignore[arg-type]
+        if self._meeting_memory.should_compact():
+            self._spawn(self._maybe_compact_memory())
         if speaker == "ME":
             # Own speech is recorded for 2-way suggestion context & Save; no need to translate
             return
@@ -393,8 +454,12 @@ class TeamsCopilotApp:
             meta_text = ""
             if meta_holder:
                 sec = float(meta_holder.get("total_ms", 0.0)) / 1000.0
+                tier_lbl = str(meta_holder.get("tier", self._llm.advisor_tier)).capitalize()
                 lvl = "Low" if meta_holder.get("level") == "low" else "Fast"
-                parts = [f"{sec:.1f}s", lvl]
+                parts = [f"{sec:.1f}s", tier_lbl, lvl]
+                mem_cnt = int(meta_holder.get("memory_bullets", 0) or 0)
+                if mem_cnt > 0:
+                    parts.append(f"Mem:{mem_cnt}")
                 if meta_holder.get("explicit_cache"):
                     parts.append("Cached")
                 if meta_holder.get("reloaded"):
@@ -442,6 +507,160 @@ class TeamsCopilotApp:
         """Switch Advisor thinking level between 'low' and 'minimal' from the UI header."""
         new_level = self._llm.toggle_advisor_thinking_level()
         self._overlay.set_thinking_ui(new_level)
+
+    async def switch_advisor_tier(self, tier: str) -> None:
+        """Live-switch Advisor Gemini tier ('lite' | 'flash' | 'pro') from Overlay or Tray."""
+        if tier not in ADVISOR_TIERS:
+            return
+        target: AdvisorTierName = tier  # type: ignore[assignment]
+        try:
+            model_name = await self._llm.set_advisor_tier(target)
+            self._overlay.set_advisor_tier_ui(target, model_map=self._settings.llm.advisor_models)
+            if self._tray is not None:
+                self._tray.set_advisor_tier(target)
+            ctx = self._llm.context_loader.context
+            self._overlay.set_docs_count(
+                ctx.doc_count,
+                explicit_cache=ctx.explicit_cache_used,
+                est_tokens=ctx.est_tokens,
+            )
+            logger.info("UI switched Advisor model -> %s (%s)", target, model_name)
+        except Exception as exc:
+            logger.error("Failed switching Advisor tier to %s: %s", tier, exc)
+            self._overlay.set_status("Lỗi chuyển model AI", color="#EF4444")
+
+    def _refresh_projects_ui(self) -> None:
+        projects = list_project_profiles(self._settings.base_context_path)
+        active = self._settings.active_project.strip()
+        if active and active not in projects:
+            projects = sorted(projects + [active])
+        self._overlay.set_projects_ui(active, projects)
+        if self._tray is not None:
+            self._tray.set_projects(active, projects)
+
+    async def switch_project(self, project_name: str) -> None:
+        """Switch active project profile so Advisor & Log use ONLY that project's context folder."""
+        target = project_name.strip()
+        async with self._project_lock:
+            label = target or "Default"
+            self._overlay.set_status(f"Đang nạp dự án {label}...", color="#38BDF8")
+            try:
+                ctx = await self._llm.context_loader.set_project(target)
+                self._recorder.set_project(target)
+                self._refresh_projects_ui()
+                self._overlay.set_docs_count(
+                    ctx.doc_count,
+                    explicit_cache=ctx.explicit_cache_used,
+                    est_tokens=ctx.est_tokens,
+                )
+                self._overlay.set_paused_ui(self._paused)
+                logger.info(
+                    "Switched active project -> %s (%d docs, ~%d tokens)",
+                    label,
+                    ctx.doc_count,
+                    ctx.est_tokens,
+                )
+            except Exception as exc:
+                logger.error("Failed switching project to %s: %s", label, exc)
+                self._overlay.set_status("Lỗi chuyển dự án", color="#EF4444")
+
+    async def create_and_switch_project(self, raw_name: str) -> None:
+        """Create a new isolated project folder under context/projects/ and switch to it."""
+        try:
+            proj_name, proj_dir = create_project_profile(
+                self._settings.base_context_path, raw_name
+            )
+        except ValueError as exc:
+            self._overlay.set_status(str(exc), color="#EF4444")
+            return
+        logger.info("Created new project profile '%s' -> %s", proj_name, proj_dir)
+        await self.switch_project(proj_name)
+
+    async def summarize_and_log_meeting(self, auto_on_exit: bool = False) -> int:
+        """Summarize unlogged utterances and append concise bullets to active project's today_update.md."""
+        async with self._log_lock:
+            if auto_on_exit:
+                min_lines = self._settings.transcript.auto_log_min_utterances
+                if self._recorder.unlogged_count < min_lines:
+                    logger.debug(
+                        "Skipping auto-log on exit (%d < %d unlogged utterances)",
+                        self._recorder.unlogged_count,
+                        min_lines,
+                    )
+                    return 0
+
+            transcript = self._recorder.get_unlogged_transcript()
+            if not transcript:
+                if not auto_on_exit:
+                    self._overlay.show_log_feedback(0)
+                return 0
+
+            if not auto_on_exit:
+                self._overlay.set_log_busy(True)
+            else:
+                self._overlay.set_status("Đang tự động log...", color="#F59E0B")
+
+            try:
+                coro = self._llm.summarize_meeting_for_log(transcript)
+                if auto_on_exit:
+                    bullets = await asyncio.wait_for(
+                        coro, timeout=self._settings.transcript.auto_log_timeout_sec
+                    )
+                else:
+                    bullets = await coro
+
+                if not bullets:
+                    if not auto_on_exit:
+                        self._overlay.show_log_feedback(0)
+                    return 0
+
+                now = datetime.now()
+                today_path = self._settings.context_path / "today_update.md"
+                append_daily_log_entry(
+                    today_path,
+                    bullets=bullets,
+                    date_str=now.strftime("%Y-%m-%d"),
+                    meeting_label=now.strftime("%H:%M"),
+                )
+                self._recorder.mark_logged()
+
+                if not auto_on_exit:
+                    count = await self._llm.reload_context()
+                    ctx = self._llm.context_loader.context
+                    self._overlay.set_docs_count(
+                        count,
+                        explicit_cache=ctx.explicit_cache_used,
+                        est_tokens=ctx.est_tokens,
+                    )
+                    self._refresh_budget_ui()
+                    self._overlay.show_log_feedback(len(bullets))
+                    proj_tag = self._settings.active_project or "Default"
+                    preview_lines = [
+                        f"Q: Logged {len(bullets)} bullets -> {proj_tag}/today_update.md ({now.strftime('%Y-%m-%d %H:%M')})"
+                    ]
+                    preview_lines.extend(f"- {b}" for b in bullets)
+                    self._overlay.begin_suggestion()
+                    self._overlay.append_suggestion_chunk("\n".join(preview_lines))
+                    self._overlay.finish_suggestion(meta_text="Logged ✓")
+
+                logger.info(
+                    "Appended %d meeting summary bullets (%s) -> %s",
+                    len(bullets),
+                    "auto-exit" if auto_on_exit else "manual",
+                    today_path,
+                )
+                return len(bullets)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Auto-log on exit timed out after %.1fs; continuing shutdown",
+                    self._settings.transcript.auto_log_timeout_sec,
+                )
+                return 0
+            except Exception as exc:
+                logger.error("Summarize & Log failed: %s", exc)
+                if not auto_on_exit:
+                    self._overlay.show_log_feedback(None, error=str(exc))
+                return 0
 
     @staticmethod
     def _drain_audio_queue(queue: asyncio.Queue[AudioChunk] | None) -> None:
@@ -511,6 +730,7 @@ class TeamsCopilotApp:
         try:
             count = await self._llm.reload_context()
             ctx = self._llm.context_loader.context
+            self._refresh_projects_ui()
             self._overlay.set_docs_count(
                 count,
                 explicit_cache=ctx.explicit_cache_used,
@@ -590,6 +810,8 @@ class TeamsCopilotApp:
                 await asyncio.sleep(5.0)
                 self._refresh_budget_ui()
                 self._usage.flush()
+                if self._meeting_memory.should_compact():
+                    self._spawn(self._maybe_compact_memory())
         except asyncio.CancelledError:
             raise
 
@@ -621,6 +843,10 @@ class TeamsCopilotApp:
         if self._bg_tasks:
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
 
+        # Auto-log meeting summary to active project's today_update.md if user forgot to click Log
+        if self._settings.transcript.auto_log_on_exit:
+            await self.summarize_and_log_meeting(auto_on_exit=True)
+
         await self._llm.close()
         self._usage.flush()
         logger.info(self._usage.format_session_summary())
@@ -639,8 +865,16 @@ def main() -> int:
         datefmt="%H:%M:%S",
     )
 
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--project", type=str, default="", help="Project profile name under context/projects/")
+    cli_args, qt_argv = parser.parse_known_args(sys.argv[1:])
+
     settings = load_settings()
-    qt_app = QApplication(sys.argv)
+    if cli_args.project.strip():
+        proj = sanitize_project_name(cli_args.project)
+        if proj:
+            settings.active_project = proj
+    qt_app = QApplication([sys.argv[0], *qt_argv])
     qt_app.setQuitOnLastWindowClosed(False)
 
     loop = qasync.QEventLoop(qt_app)

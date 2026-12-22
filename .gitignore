@@ -5,6 +5,8 @@
 context/today_update.md
 context/docs/*
 !context/docs/.gitkeep
+context/projects/*
+!context/projects/.gitkeep
 transcripts/
 usage/
 ab_translation_report.md

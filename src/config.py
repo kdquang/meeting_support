@@ -59,17 +59,31 @@ class STTConfig(BaseModel):
 
 class LLMConfig(BaseModel):
     translator_model: str = "gemini-3.5-flash-lite"
-    advisor_model: str = "gemini-3.5-flash-lite"
+    advisor_model: str = "gemini-3.8-flash"
+    advisor_models: dict[str, str] = Field(
+        default_factory=lambda: {
+            "lite": "gemini-3.5-flash-lite",
+            "flash": "gemini-3.8-flash",
+            "pro": "gemini-2.5-pro",
+        }
+    )
     advisor_thinking_level: Literal["minimal", "low"] = "low"
     transcript_window_sec: int = Field(default=90, ge=15, le=600)
+    memory_compact_min_words: int = Field(default=250, ge=50, le=2000)
+    memory_compact_interval_sec: float = Field(default=240.0, ge=30.0, le=1200.0)
+    today_log_max_days: int = Field(default=14, ge=1, le=90)
     cache_ttl_sec: int = Field(default=2700, ge=300, le=86400)
     cache_min_chars: int = Field(default=8500, ge=1000)
     context_dir: str = "context"
+    default_project: str = ""
 
 
 class TranscriptConfig(BaseModel):
     output_dir: str = "transcripts"
     auto_save_on_exit: bool = True
+    auto_log_on_exit: bool = True
+    auto_log_min_utterances: int = Field(default=8, ge=1, le=200)
+    auto_log_timeout_sec: float = Field(default=8.0, ge=2.0, le=30.0)
 
 
 class BudgetConfig(BaseModel):
@@ -91,6 +105,10 @@ class PricingConfig(BaseModel):
     speechmatics_per_min: float = Field(default=0.0067, ge=0.0)  # ~$0.40/hr Realtime Enhanced
     gemini_input_per_m: float = Field(default=0.30, ge=0.0)
     gemini_output_per_m: float = Field(default=2.50, ge=0.0)
+    gemini_flash_input_per_m: float = Field(default=0.75, ge=0.0)
+    gemini_flash_output_per_m: float = Field(default=3.75, ge=0.0)
+    gemini_pro_input_per_m: float = Field(default=2.00, ge=0.0)
+    gemini_pro_output_per_m: float = Field(default=12.00, ge=0.0)
     gemini_cache_read_per_m: float = Field(default=0.03, ge=0.0)
     gemini_cache_storage_per_m_hour: float = Field(default=1.00, ge=0.0)
 
@@ -120,12 +138,24 @@ class Settings(BaseModel):
     assemblyai_api_key: str = ""
     speechmatics_api_key: str = ""
     gemini_api_key: str = ""
+    active_project: str = ""
     project_root: Path = PROJECT_ROOT
 
     @property
-    def context_path(self) -> Path:
+    def base_context_path(self) -> Path:
         path = Path(self.llm.context_dir)
         return path if path.is_absolute() else (self.project_root / path)
+
+    @property
+    def projects_root(self) -> Path:
+        return self.base_context_path / "projects"
+
+    @property
+    def context_path(self) -> Path:
+        proj = self.active_project.strip()
+        if proj:
+            return self.projects_root / proj
+        return self.base_context_path
 
     @property
     def transcript_dir(self) -> Path:
@@ -148,7 +178,7 @@ def load_settings(config_path: Path | str | None = None) -> Settings:
                 raw_yaml = loaded
 
     secrets = EnvSecrets()
-    return Settings(
+    settings = Settings(
         **raw_yaml,
         deepgram_api_key=secrets.deepgram_api_key.strip(),
         assemblyai_api_key=secrets.assemblyai_api_key.strip(),
@@ -156,3 +186,6 @@ def load_settings(config_path: Path | str | None = None) -> Settings:
         gemini_api_key=secrets.gemini_api_key.strip(),
         project_root=PROJECT_ROOT,
     )
+    if not settings.active_project and settings.llm.default_project.strip():
+        settings.active_project = settings.llm.default_project.strip()
+    return settings

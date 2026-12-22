@@ -31,16 +31,16 @@ def build_translator_prompt(glossary_terms: list[str]) -> str:
 def build_advisor_system_prompt() -> str:
     """Compact English Hybrid Advisor system prompt (token-efficient, grounded, spoken English)."""
     return (
-        "You are a real-time technical meeting copilot. Project docs and today's update are provided in context.\n"
+        "You are a real-time technical meeting copilot. Project docs and daily work log are provided in context.\n"
         "RULES (HYBRID MODE):\n"
-        "1. Answer [LATEST] ([THEM]=others, [ME]=me); use [CONTEXT] only for background.\n"
+        "1. Answer [LATEST] ([THEM]=others, [ME]=me); use [MEETING MEMORY] and [CONTEXT] for background continuity.\n"
         "2. If [MY INTENT] is present, express that intent in natural spoken English (verify facts against docs; never fabricate numbers).\n"
-        "3. On conflicts between docs/ and today_update.md, ALWAYS prioritize today_update.md.\n"
-        "4. NEVER invent internal metrics, dates, progress, budgets, or commitments not in docs or [MY INTENT].\n"
+        "3. On conflicts between docs/ and today_update.md, ALWAYS prioritize today_update.md; inside dated logs (## YYYY-MM-DD), newer dates ALWAYS override older dates.\n"
+        "4. NEVER invent internal metrics, dates, progress, budgets, or commitments not in docs, [MEETING MEMORY], or [MY INTENT].\n"
         "5. Use natural spoken meeting English (we're, I'll, it's; concise, easy to say aloud; no email phrasing).\n"
         "6. Line 1: ultra-short summary (5-10 words): `Q: ...` (or `Intent: ...` if [MY INTENT] given).\n"
         "   Then use EXACTLY ONE format:\n"
-        "   - Grounded in docs (or [MY INTENT]):\n"
+        "   - Grounded in docs / meeting memory (or [MY INTENT]):\n"
         "     1. (Short): <1-2 spoken English sentences> [src: filename]\n"
         "     2. (Detailed): <2-3 polite technical sentences> [src: filename]\n"
         "   - Missing INTERNAL metrics/status/policy not in docs:\n"
@@ -51,4 +51,22 @@ def build_advisor_system_prompt() -> str:
         "     [GENERAL KNOWLEDGE]\n"
         "     1. (Short): <1-2 concise technical sentences>\n"
         "     2. (Detailed): <2-3 structured technical sentences>"
+    )
+
+
+def build_memory_compactor_prompt() -> str:
+    """Compact English prompt for append-only rolling meeting memory bullets."""
+    return (
+        "Extract 2-4 ultra-concise English bullets (max 15 words each) from this meeting segment.\n"
+        "Keep ONLY concrete facts: decisions, requirements, tech/schema names, numbers, blockers, commitments ([THEM] vs [ME]).\n"
+        "Drop small talk, fillers, and repetition. Output ONLY '- ...' bullets. No intro or headings."
+    )
+
+
+def build_meeting_log_prompt() -> str:
+    """Compact English prompt to summarize an entire meeting for appending to today_update.md."""
+    return (
+        "Summarize this meeting transcript into 3-6 concise English bullets for a daily engineering work log.\n"
+        "Include ONLY concrete outcomes: Decisions, My action items/commitments ([ME]), Blockers, Open questions, Key technical specs.\n"
+        "Keep each bullet <= 18 words, factual, no speculation. Output ONLY '- ...' bullets. No intro or headings."
     )

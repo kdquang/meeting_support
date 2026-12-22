@@ -27,11 +27,16 @@ class TranscriptRecorder:
     modifying any in-memory state.
     """
 
-    def __init__(self, output_dir: Path) -> None:
+    def __init__(self, output_dir: Path, project_name: str = "") -> None:
         self._output_dir = output_dir
+        self._project_name = project_name.strip()
         self._entries: list[RecordedLine] = []
         self._last_saved_path: Path | None = None
         self._last_saved_count: int = 0
+        self._last_logged_count: int = 0
+
+    def set_project(self, project_name: str) -> None:
+        self._project_name = project_name.strip()
 
     @property
     def line_count(self) -> int:
@@ -42,8 +47,42 @@ class TranscriptRecorder:
         return len(self._entries) > self._last_saved_count
 
     @property
+    def unlogged_count(self) -> int:
+        return max(0, len(self._entries) - self._last_logged_count)
+
+    @property
+    def has_unlogged_changes(self) -> bool:
+        return self.unlogged_count > 0
+
+    @property
     def last_saved_path(self) -> Path | None:
         return self._last_saved_path
+
+    def mark_logged(self) -> None:
+        self._last_logged_count = len(self._entries)
+
+    @staticmethod
+    def _format_entries(entries: list[RecordedLine], max_chars: int = 40_000) -> str:
+        if not entries:
+            return ""
+        lines = [
+            f"[{e.timestamp.strftime('%H:%M')}] [{e.speaker}]: {e.text}"
+            for e in entries
+        ]
+        joined = "\n".join(lines)
+        if len(joined) <= max_chars:
+            return joined
+        return joined[-max_chars:]
+
+    def get_full_transcript(self, max_chars: int = 40_000) -> str:
+        """Return full recorded English meeting transcript formatted for summarization."""
+        return self._format_entries(self._entries, max_chars=max_chars)
+
+    def get_unlogged_transcript(self, max_chars: int = 40_000) -> str:
+        """Return only utterances recorded since the last successful Summarize & Log."""
+        if not self.has_unlogged_changes:
+            return ""
+        return self._format_entries(self._entries[self._last_logged_count :], max_chars=max_chars)
 
     def record(
         self,
@@ -69,7 +108,8 @@ class TranscriptRecorder:
         save_ts = now or datetime.now()
         self._output_dir.mkdir(parents=True, exist_ok=True)
 
-        base_name = f"meeting_{save_ts.strftime('%Y-%m-%d_%H-%M-%S')}"
+        proj_prefix = f"meeting_{self._project_name}_" if self._project_name else "meeting_"
+        base_name = f"{proj_prefix}{save_ts.strftime('%Y-%m-%d_%H-%M-%S')}"
         file_path = self._output_dir / f"{base_name}.md"
         suffix = 1
         while file_path.exists():

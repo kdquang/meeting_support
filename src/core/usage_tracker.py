@@ -200,6 +200,23 @@ class UsageTracker:
             use_keyterms=use_keyterms,
         )
 
+    def _gemini_rates_for_model(self, model: str) -> tuple[float, float, float]:
+        """Return (input_per_m, output_per_m, cache_read_per_m) based on model tier."""
+        m = (model or "").lower()
+        if "pro" in m or "neon" in m or "carbon" in m:
+            in_rate = self._pricing.gemini_pro_input_per_m
+            out_rate = self._pricing.gemini_pro_output_per_m
+            return in_rate, out_rate, in_rate * 0.10
+        if "flash" in m and "lite" not in m:
+            in_rate = self._pricing.gemini_flash_input_per_m
+            out_rate = self._pricing.gemini_flash_output_per_m
+            return in_rate, out_rate, in_rate * 0.10
+        return (
+            self._pricing.gemini_input_per_m,
+            self._pricing.gemini_output_per_m,
+            self._pricing.gemini_cache_read_per_m,
+        )
+
     def add_gemini_usage(
         self,
         kind: Literal["translate", "advisor"],
@@ -207,6 +224,7 @@ class UsageTracker:
         cached_tokens: int,
         output_tokens: int,
         thoughts_tokens: int,
+        model: str = "",
     ) -> float:
         """Record Gemini token usage without double-counting cached tokens inside prompt_tokens."""
         _, day_key = self._ensure_month_loaded()
@@ -216,10 +234,11 @@ class UsageTracker:
         out_tok = max(0, int(output_tokens or 0))
         think_tok = max(0, int(thoughts_tokens or 0))
 
+        in_rate, out_rate, cache_rate = self._gemini_rates_for_model(model)
         usd = (
-            (non_cached_input / 1_000_000.0) * self._pricing.gemini_input_per_m
-            + (cached_tok / 1_000_000.0) * self._pricing.gemini_cache_read_per_m
-            + ((out_tok + think_tok) / 1_000_000.0) * self._pricing.gemini_output_per_m
+            (non_cached_input / 1_000_000.0) * in_rate
+            + (cached_tok / 1_000_000.0) * cache_rate
+            + ((out_tok + think_tok) / 1_000_000.0) * out_rate
         )
 
         call_field = "gemini_translate_calls" if kind == "translate" else "gemini_advisor_calls"

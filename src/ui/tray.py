@@ -50,6 +50,9 @@ class CopilotSystemTray(QObject):
     pause_toggled = Signal()
     mic_toggled = Signal()
     stt_provider_selected = Signal(str)
+    advisor_tier_selected = Signal(str)
+    project_selected = Signal(str)
+    summarize_log_requested = Signal()
     save_requested = Signal()
     reload_requested = Signal()
     quit_requested = Signal()
@@ -61,6 +64,9 @@ class CopilotSystemTray(QObject):
         self._pause_action: QAction | None = None
         self._mic_action: QAction | None = None
         self._stt_actions: dict[str, QAction] = {}
+        self._ai_actions: dict[str, QAction] = {}
+        self._proj_menu: QMenu | None = None
+        self._proj_actions: dict[str, QAction] = {}
         self._last_color: str = "#F59E0B"
 
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -99,6 +105,26 @@ class CopilotSystemTray(QObject):
             act.triggered.connect(lambda _checked=False, p=key: self.stt_provider_selected.emit(p))
             stt_group.addAction(act)
             self._stt_actions[key] = act
+
+        ai_menu = menu.addMenu("Chọn Model Gợi ý (AI)")
+        ai_group = QActionGroup(ai_menu)
+        ai_group.setExclusive(True)
+        for key, label in (
+            ("lite", "Lite — Siêu nhanh / Rẻ"),
+            ("flash", "Flash — Cân bằng (Khuyên dùng)"),
+            ("pro", "Pro — Suy luận sâu"),
+        ):
+            act = ai_menu.addAction(label)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _checked=False, t=key: self.advisor_tier_selected.emit(t))
+            ai_group.addAction(act)
+            self._ai_actions[key] = act
+
+        self._proj_menu = menu.addMenu("Chọn Dự án")
+        self.set_projects("", [])
+
+        log_act = menu.addAction("Tóm tắt → today_update.md")
+        log_act.triggered.connect(self.summarize_log_requested.emit)
 
         save_act = menu.addAction("Lưu hội thoại  (Ctrl+Alt+S)")
         save_act.triggered.connect(self.save_requested.emit)
@@ -151,6 +177,38 @@ class CopilotSystemTray(QObject):
     def set_stt_provider(self, provider: str) -> None:
         for key, act in self._stt_actions.items():
             act.setChecked(key == provider)
+
+    def set_advisor_tier(self, tier: str) -> None:
+        for key, act in self._ai_actions.items():
+            act.setChecked(key == tier)
+
+    def set_projects(self, active_project: str, projects: list[str]) -> None:
+        if self._proj_menu is None:
+            return
+        active = active_project.strip()
+        self._proj_menu.clear()
+        self._proj_actions.clear()
+        group = QActionGroup(self._proj_menu)
+        group.setExclusive(True)
+
+        default_act = self._proj_menu.addAction("Default (context/)")
+        default_act.setCheckable(True)
+        default_act.setChecked(active == "")
+        default_act.triggered.connect(lambda _checked=False: self.project_selected.emit(""))
+        group.addAction(default_act)
+        self._proj_actions[""] = default_act
+
+        if projects:
+            self._proj_menu.addSeparator()
+            for proj in projects:
+                act = self._proj_menu.addAction(proj)
+                act.setCheckable(True)
+                act.setChecked(proj == active)
+                act.triggered.connect(
+                    lambda _checked=False, p=proj: self.project_selected.emit(p)
+                )
+                group.addAction(act)
+                self._proj_actions[proj] = act
 
     def cleanup(self) -> None:
         if self._tray is not None:

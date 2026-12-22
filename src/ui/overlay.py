@@ -22,6 +22,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -109,6 +110,54 @@ QPushButton#SttBtn:hover {
     background-color: rgba(14, 165, 233, 195);
 }
 QPushButton#SttBtn::menu-indicator {
+    image: none;
+    width: 0px;
+}
+QPushButton#AiBtn {
+    background-color: rgba(139, 92, 246, 135);
+    color: #F5F3FF;
+    border: 1px solid rgba(196, 181, 253, 150);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#AiBtn:hover {
+    background-color: rgba(139, 92, 246, 200);
+}
+QPushButton#AiBtn::menu-indicator {
+    image: none;
+    width: 0px;
+}
+QPushButton#LogBtn {
+    background-color: rgba(245, 158, 11, 145);
+    color: #FFFBEB;
+    border: 1px solid rgba(252, 211, 77, 155);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#LogBtn:hover {
+    background-color: rgba(245, 158, 11, 210);
+}
+QPushButton#LogBtn:disabled {
+    background-color: rgba(245, 158, 11, 75);
+    color: rgba(255, 251, 235, 160);
+}
+QPushButton#ProjBtn {
+    background-color: rgba(20, 184, 166, 130);
+    color: #F0FDFA;
+    border: 1px solid rgba(94, 234, 212, 145);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#ProjBtn:hover {
+    background-color: rgba(20, 184, 166, 195);
+}
+QPushButton#ProjBtn::menu-indicator {
     image: none;
     width: 0px;
 }
@@ -305,6 +354,10 @@ class OverlayWindow(QWidget):
     mic_toggled = Signal()
     thinking_toggled = Signal()
     stt_provider_selected = Signal(str)
+    advisor_tier_selected = Signal(str)
+    project_selected = Signal(str)
+    project_create_requested = Signal(str)
+    summarize_log_requested = Signal()
     close_requested = Signal()
     status_changed = Signal(str, str)
 
@@ -444,13 +497,54 @@ class OverlayWindow(QWidget):
 
         header_vbox.addLayout(row1)
 
-        # Row 2: Slim cost & budget indicator (B2) + STT Model selector
+        # Row 2: Slim cost & budget indicator (B2) + Project + Log + AI Model + STT Model selectors
         row2 = QHBoxLayout()
-        row2.setSpacing(6)
+        row2.setSpacing(5)
         self._cost_badge = QLabel("Today $0.000 | Gem $0.00/$3.00", self._header)
         self._cost_badge.setObjectName("CostBadge")
         row2.addWidget(self._cost_badge)
         row2.addStretch(1)
+
+        self._proj_btn = QPushButton("Proj: Default ▾", self._header)
+        self._proj_btn.setObjectName("ProjBtn")
+        self._proj_btn.setToolTip(
+            "Chọn dự án riêng biệt trong context/projects/ (chỉ nạp tài liệu & ghi log cho đúng dự án đang chọn)"
+        )
+        self._proj_menu = QMenu(self._proj_btn)
+        self._proj_actions: dict[str, QAction] = {}
+        self._proj_btn.setMenu(self._proj_menu)
+        self.set_projects_ui("", [])
+        row2.addWidget(self._proj_btn)
+
+        self._log_btn = QPushButton("Log", self._header)
+        self._log_btn.setObjectName("LogBtn")
+        self._log_btn.setToolTip(
+            "Tóm tắt cuộc họp bằng tiếng Anh gọn và tự động nối vào context/today_update.md theo ngày hôm nay"
+        )
+        self._log_btn.clicked.connect(self.summarize_log_requested.emit)
+        row2.addWidget(self._log_btn)
+
+        self._ai_btn = QPushButton("AI: Flash ▾", self._header)
+        self._ai_btn.setObjectName("AiBtn")
+        self._ai_btn.setToolTip("Chọn model Gemini cho luồng Gợi ý (Lite / Flash / Pro)")
+        self._ai_menu = QMenu(self._ai_btn)
+        self._ai_action_group = QActionGroup(self._ai_menu)
+        self._ai_action_group.setExclusive(True)
+        self._ai_actions: dict[str, QAction] = {}
+        self._ai_menu_labels: dict[str, str] = {
+            "lite": "Lite — Siêu nhanh / Rẻ",
+            "flash": "Flash — Cân bằng (Khuyên dùng)",
+            "pro": "Pro — Suy luận sâu",
+        }
+        for key, label in self._ai_menu_labels.items():
+            act = QAction(label, self._ai_menu)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _checked=False, t=key: self.advisor_tier_selected.emit(t))
+            self._ai_action_group.addAction(act)
+            self._ai_menu.addAction(act)
+            self._ai_actions[key] = act
+        self._ai_btn.setMenu(self._ai_menu)
+        row2.addWidget(self._ai_btn)
 
         self._stt_btn = QPushButton("STT: AssemblyAI ▾", self._header)
         self._stt_btn.setObjectName("SttBtn")
@@ -658,6 +752,99 @@ class OverlayWindow(QWidget):
             else:
                 act.setText(base_label)
             act.setChecked(key == provider)
+
+    def set_advisor_tier_ui(
+        self,
+        tier: str,
+        model_map: dict[str, str] | None = None,
+    ) -> None:
+        short_names = {"lite": "Lite", "flash": "Flash", "pro": "Pro"}
+        name = short_names.get(tier, tier.capitalize())
+        self._ai_btn.setText(f"AI: {name} ▾")
+        active_model = (model_map or {}).get(tier, "")
+        if active_model:
+            self._ai_btn.setToolTip(
+                f"Model Gợi ý hiện tại: {active_model} (bấm để chuyển Lite / Flash / Pro)"
+            )
+        for key, act in self._ai_actions.items():
+            base_label = self._ai_menu_labels[key]
+            model_id = (model_map or {}).get(key, "")
+            act.setText(f"{base_label} ({model_id})" if model_id else base_label)
+            act.setChecked(key == tier)
+
+    def set_log_busy(self, busy: bool) -> None:
+        self._log_btn.setEnabled(not busy)
+        self._log_btn.setText("Logging..." if busy else "Log")
+
+    def show_log_feedback(self, bullet_count: int | None, error: str | None = None) -> None:
+        self._log_btn.setEnabled(True)
+        if error:
+            self._log_btn.setText("Log lỗi")
+            self._log_btn.setToolTip(f"Lỗi tóm tắt/ghi log: {error}")
+        elif bullet_count and bullet_count > 0:
+            self._log_btn.setText(f"Logged ({bullet_count}) ✓")
+            self._log_btn.setToolTip(
+                f"Đã nối {bullet_count} gạch đầu dòng vào context/today_update.md"
+            )
+        else:
+            self._log_btn.setText("Chưa có câu")
+            self._log_btn.setToolTip("Chưa có hội thoại nào để tóm tắt vào today_update.md")
+        QTimer.singleShot(3000, self._reset_log_button_label)
+
+    def _reset_log_button_label(self) -> None:
+        if self._log_btn.isEnabled():
+            self._log_btn.setText("Log")
+
+    def set_projects_ui(self, active_project: str, projects: list[str]) -> None:
+        active = active_project.strip()
+        display = active or "Default"
+        short = display if len(display) <= 14 else f"{display[:13]}…"
+        self._proj_btn.setText(f"Proj: {short} ▾")
+        folder_desc = f"context/projects/{active}/" if active else "context/"
+        self._proj_btn.setToolTip(
+            f"Dự án hiện tại: {display} ({folder_desc})\n"
+            "Bấm để chuyển dự án hoặc tạo dự án mới (gợi ý & log chỉ dùng tài liệu của dự án này)"
+        )
+
+        self._proj_menu.clear()
+        self._proj_actions.clear()
+        group = QActionGroup(self._proj_menu)
+        group.setExclusive(True)
+
+        default_act = QAction("Default (context/)", self._proj_menu)
+        default_act.setCheckable(True)
+        default_act.setChecked(active == "")
+        default_act.triggered.connect(lambda _checked=False: self.project_selected.emit(""))
+        group.addAction(default_act)
+        self._proj_menu.addAction(default_act)
+        self._proj_actions[""] = default_act
+
+        if projects:
+            self._proj_menu.addSeparator()
+            for proj in projects:
+                act = QAction(proj, self._proj_menu)
+                act.setCheckable(True)
+                act.setChecked(proj == active)
+                act.triggered.connect(
+                    lambda _checked=False, p=proj: self.project_selected.emit(p)
+                )
+                group.addAction(act)
+                self._proj_menu.addAction(act)
+                self._proj_actions[proj] = act
+
+        self._proj_menu.addSeparator()
+        new_act = QAction("+ Tạo dự án mới...", self._proj_menu)
+        new_act.triggered.connect(self._prompt_new_project)
+        self._proj_menu.addAction(new_act)
+
+    def _prompt_new_project(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            "Tạo dự án mới",
+            "Tên thư mục dự án (chỉ dùng chữ, số, '-' hoặc '_'):",
+        )
+        if ok and name.strip():
+            self.project_create_requested.emit(name.strip())
 
     def set_cost_text(
         self,

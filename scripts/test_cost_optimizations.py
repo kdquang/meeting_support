@@ -25,8 +25,17 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import BudgetConfig, PricingConfig, load_settings
-from src.core.context_loader import CACHE_DISPLAY_NAME, ContextLoader
+from src.core.context_loader import (
+    CACHE_DISPLAY_NAME,
+    ContextLoader,
+    append_daily_log_entry,
+    create_project_profile,
+    list_project_profiles,
+    prune_daily_log,
+    sanitize_project_name,
+)
 from src.core.llm_engine import DualLLMEngine, _strip_translation_prefix, try_local_social_translation
+from src.core.meeting_memory import MeetingMemoryManager, parse_summary_bullets
 from src.core.stt_assemblyai import (
     extract_progressive_chunks,
     is_dangling_end_word,
@@ -41,6 +50,7 @@ from src.core.stt_speechmatics import (
     extract_speechmatics_transcript,
 )
 from src.core.transcript_buffer import TranscriptBuffer
+from src.core.transcript_recorder import TranscriptRecorder
 from src.core.usage_tracker import UsageTracker
 
 
@@ -268,8 +278,31 @@ def test_ui_new_buttons() -> None:
     )
     assert "[NOT IN DOCS]" in rendered and "[src: today_update.md]" in rendered
 
+    ai_picks: list[str] = []
+    log_clicks: list[int] = []
+    win.advisor_tier_selected.connect(ai_picks.append)
+    win.summarize_log_requested.connect(lambda: log_clicks.append(1))
+    win.set_advisor_tier_ui("flash", {"lite": "gemini-3.5-flash-lite", "flash": "gemini-3.8-flash", "pro": "gemini-2.5-pro"})
+    assert win._ai_btn.text() == "AI: Flash ▾"
+    win._ai_actions["pro"].trigger()
+    assert ai_picks == ["pro"]
+    win.set_advisor_tier_ui("pro")
+    assert win._ai_btn.text() == "AI: Pro ▾" and win._ai_actions["pro"].isChecked()
+    win._log_btn.click()
+    assert log_clicks == [1]
+    win.show_log_feedback(4)
+    assert "Logged (4)" in win._log_btn.text()
+
+    proj_picks: list[str] = []
+    win.project_selected.connect(proj_picks.append)
+    win.set_projects_ui("social-app", ["data-migration", "social-app"])
+    assert win._proj_btn.text() == "Proj: social-app ▾"
+    assert win._proj_actions["social-app"].isChecked()
+    win._proj_actions["data-migration"].trigger()
+    assert proj_picks == ["data-migration"]
+
     win.close()
-    print("  [PASS] UI: Mic toggle, Think toggle, STT model switcher, and CostBadge verified")
+    print("  [PASS] UI: Mic, Think, Proj, Log, AI tier switcher, STT switcher, and CostBadge verified")
 
 
 def test_assemblyai_anti_chop_and_vi_prefix() -> None:
@@ -363,6 +396,152 @@ def test_speechmatics_client_and_routing() -> None:
     print("  [PASS] Speechmatics StartRecognition, transcript parser, routing & billing verified")
 
 
+async def test_phase1_memory_daily_log_and_advisor_tiers() -> None:
+    # 1. Append-only rolling meeting memory
+    mem = MeetingMemoryManager(window_sec=90.0, min_words=50, max_interval_sec=120.0)
+    t0 = 1000.0
+    mem.add(" ".join(f"word{i}" for i in range(60)), speaker="THEM", now=t0)
+    mem.add("Recent question right now", speaker="THEM", now=t0 + 95.0)
+    # At t0 + 95s, the 60-word turn is aged out (>90s) while the recent turn is still live!
+    assert mem.should_compact(now=t0 + 95.0) is True
+
+    async def _fake_compact(seg: str) -> str:
+        assert "word0" in seg and "Recent question" not in seg
+        return "- Decided 2 post types: image and video.\n- Reaction entity maps reaction_id to type."
+
+    added = await mem.compact_if_ready(_fake_compact, now=t0 + 95.0)
+    assert added == 2 and mem.bullet_count == 2
+    formatted = mem.format_for_advisor()
+    assert "Decided 2 post types" in formatted and "Reaction entity" in formatted
+    assert mem.should_compact(now=t0 + 96.0) is False  # Recent turn remains uncompacted
+
+    # 2. Daily log pruning & append
+    multi_day = (
+        "# Project\n- ETL Migration\n\n"
+        "## 2026-12-20\n- Old day 1\n\n"
+        "## 2026-12-21\n- Day 2\n\n"
+        "## 2026-12-22\n- Latest day 3\n"
+    )
+    pruned = prune_daily_log(multi_day, max_days=2)
+    assert "# Project" in pruned and "2026-12-20" not in pruned and "2026-12-21" in pruned and "2026-12-22" in pruned
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log_path = Path(tmp) / "today_update.md"
+        log_path.write_text("# Project\n- ETL\n\n## 2026-12-22\n- Initial status\n", encoding="utf-8")
+        # Same date -> appends under existing ## 2026-12-22
+        append_daily_log_entry(log_path, ["Agreed on reaction fact table"], "2026-12-22", "16:30")
+        txt1 = log_path.read_text(encoding="utf-8")
+        assert txt1.count("## 2026-12-22") == 1 and "- [16:30] Agreed on reaction fact table" in txt1
+        # Next date -> creates new ## 2026-12-23 heading
+        append_daily_log_entry(log_path, ["Shipped partition fix"], "2026-12-23", "09:15")
+        txt2 = log_path.read_text(encoding="utf-8")
+        assert "## 2026-12-23" in txt2 and "- [09:15] Shipped partition fix" in txt2
+
+    # 3. Advisor model tier switching + cache invalidation + per-tier pricing
+    s = load_settings()
+    fake_client = MagicMock()
+    fake_client.aio.caches.delete = AsyncMock()
+    with tempfile.TemporaryDirectory() as tmp:
+        tracker = UsageTracker(Path(tmp), s.pricing, s.budget)
+        engine = DualLLMEngine(s, TranscriptBuffer(), client=fake_client, usage_tracker=tracker, meeting_memory=mem)
+        engine.context_loader.context.cache_name = "caches/old-flash-cache"
+        new_model = await engine.set_advisor_tier("pro")
+        assert new_model == s.llm.advisor_models["pro"]
+        assert engine.advisor_tier == "pro"
+        fake_client.aio.caches.delete.assert_awaited_once_with(name="caches/old-flash-cache")
+        assert engine.context_loader.context.cache_name is None
+
+        # Pro thinking budget must never be 0
+        pro_cfg = engine._thinking_config_for("gemini-2.5-pro", "minimal")
+        assert pro_cfg is not None and pro_cfg.thinking_budget >= 128
+
+        # Per-tier pricing check (Flash > Lite, Pro > Flash)
+        usd_lite = tracker.add_gemini_usage("translate", 1_000_000, 0, 0, 0, model="gemini-3.5-flash-lite")
+        usd_flash = tracker.add_gemini_usage("advisor", 1_000_000, 0, 0, 0, model="gemini-3.8-flash")
+        usd_pro = tracker.add_gemini_usage("advisor", 1_000_000, 0, 0, 0, model="gemini-2.5-pro")
+        assert abs(usd_lite - s.pricing.gemini_input_per_m) < 1e-6
+        assert abs(usd_flash - s.pricing.gemini_flash_input_per_m) < 1e-6
+        assert abs(usd_pro - s.pricing.gemini_pro_input_per_m) < 1e-6
+
+        # Verify meeting memory injected into Advisor query prompt
+        q = engine._build_advisor_query_prompt("earlier", "latest", meeting_memory=mem.format_for_advisor())
+        assert "[MEETING MEMORY (earlier in this meeting)]" in q and "Decided 2 post types" in q
+
+    assert parse_summary_bullets("1. First item\n- Second item\n• Third item") == [
+        "First item", "Second item", "Third item"
+    ]
+    print("  [PASS] Phase 1: Rolling memory, daily work-log prune/append, Advisor tiers & pricing verified")
+
+
+async def test_project_profiles_and_auto_log_on_exit() -> None:
+    from src.main import TeamsCopilotApp
+
+    # 1. Project profile creation, discovery & strict isolation
+    assert sanitize_project_name("Social App 2026!") == "Social-App-2026"
+    assert sanitize_project_name("../evil") == "evil"
+    assert sanitize_project_name("default") == ""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base_ctx = Path(tmp) / "context"
+        (base_ctx / "docs").mkdir(parents=True)
+        (base_ctx / "today_update.md").write_text("- Default project fact ONLY", encoding="utf-8")
+
+        p1_name, p1_dir = create_project_profile(base_ctx, "social-app")
+        p2_name, p2_dir = create_project_profile(base_ctx, "data-migration")
+        (p1_dir / "today_update.md").write_text("- Social app fact ONLY", encoding="utf-8")
+        (p2_dir / "today_update.md").write_text("- Data migration fact ONLY", encoding="utf-8")
+        assert list_project_profiles(base_ctx) == ["data-migration", "social-app"]
+
+        s = load_settings()
+        s.llm.context_dir = str(base_ctx)
+        s.active_project = ""
+        s.transcript.output_dir = str(Path(tmp) / "transcripts")
+        s.transcript.auto_log_on_exit = True
+        s.transcript.auto_log_min_utterances = 3
+
+        fake_client = MagicMock()
+        fake_client.aio.caches.list = AsyncMock(return_value=AsyncMock(__aiter__=lambda self: self, __anext__=AsyncMock(side_effect=StopAsyncIteration)))
+        fake_client.aio.caches.delete = AsyncMock()
+
+        loader = ContextLoader(s, fake_client)
+        ctx_default = await loader.load(cleanup_orphans=False)
+        assert "Default project fact ONLY" in ctx_default.combined_text
+        assert "Social app fact ONLY" not in ctx_default.combined_text
+
+        ctx_p1 = await loader.set_project(p1_name)
+        assert "Social app fact ONLY" in ctx_p1.combined_text
+        assert "Default project fact ONLY" not in ctx_p1.combined_text
+        assert "Data migration fact ONLY" not in ctx_p1.combined_text
+
+        # 2. TranscriptRecorder unlogged tracking & project-tagged snapshot filename
+        rec = TranscriptRecorder(Path(tmp) / "transcripts", project_name=p1_name)
+        for i in range(4):
+            rec.record(f"Utterance {i} about reaction table", speaker="THEM")
+        assert rec.unlogged_count == 4
+        snap = rec.save_snapshot()
+        assert snap is not None and f"meeting_{p1_name}_" in snap.name
+        rec.mark_logged()
+        assert rec.unlogged_count == 0 and rec.get_unlogged_transcript() == ""
+
+        # 3. Auto-log on exit writes ONLY to active project's today_update.md & skips if already logged
+        s.active_project = p2_name
+        app = TeamsCopilotApp(s, MagicMock())
+        app._llm.summarize_meeting_for_log = AsyncMock(return_value=["Decided BigQuery partition by date."])
+        app._llm.close = AsyncMock()
+        for i in range(3):
+            app._recorder.record(f"Migration line {i}", speaker="THEM")
+
+        await app.shutdown()
+        app._llm.summarize_meeting_for_log.assert_awaited_once()
+        p2_log = (p2_dir / "today_update.md").read_text(encoding="utf-8")
+        p1_log = (p1_dir / "today_update.md").read_text(encoding="utf-8")
+        assert "Decided BigQuery partition by date." in p2_log
+        assert "Decided BigQuery partition by date." not in p1_log
+        assert app._recorder.unlogged_count == 0
+
+    print("  [PASS] Project Profiles isolation, project-tagged Save, and Auto-Log on exit verified")
+
+
 async def test_live_5_advisor_scenarios() -> None:
     print("\nRunning 5 LIVE Advisor acceptance scenarios (advisor_thinking_level=low)...")
     settings = load_settings()
@@ -430,6 +609,8 @@ async def main() -> int:
     test_ui_new_buttons()
     test_assemblyai_anti_chop_and_vi_prefix()
     test_speechmatics_client_and_routing()
+    await test_phase1_memory_daily_log_and_advisor_tiers()
+    await test_project_profiles_and_auto_log_on_exit()
 
     if args.live:
         await test_live_5_advisor_scenarios()
