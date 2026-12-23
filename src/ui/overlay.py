@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QFontMetrics,
     QKeyEvent,
     QMouseEvent,
+    QTextBlock,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -452,7 +453,7 @@ class OverlayWindow(QWidget):
         row2.addWidget(self._cost_badge)
         row2.addStretch(1)
 
-        self._stt_btn = QPushButton("STT: AssemblyAI ▾", self._header)
+        self._stt_btn = QPushButton("STT ▾", self._header)
         self._stt_btn.setObjectName("SttBtn")
         self._stt_btn.setToolTip("Chọn model nhận diện giọng nói (chuyển trực tiếp không cần tắt app)")
         self._stt_menu = QMenu(self._stt_btn)
@@ -460,8 +461,8 @@ class OverlayWindow(QWidget):
         self._stt_action_group.setExclusive(True)
         self._stt_actions: dict[str, QAction] = {}
         self._stt_menu_labels: dict[str, str] = {
-            "assemblyai": "AssemblyAI (Universal-Streaming v3)",
-            "speechmatics": "Speechmatics (Realtime Enhanced)",
+            "assemblyai": "AssemblyAI (Universal 3.7)",
+            "speechmatics": "Speechmatics (Linden-1)",
             "deepgram": "Deepgram (Nova-3)",
         }
         for key, label in self._stt_menu_labels.items():
@@ -733,7 +734,8 @@ class OverlayWindow(QWidget):
         self,
         speaker: str = "THEM",
         source_en: str | None = None,
-    ) -> None:
+    ) -> QTextBlock:
+        """Add a subtitle line and return the block its translation goes into."""
         prefix = "[ME] " if speaker == "ME" else ""
         en_clean = " ".join(source_en.split()).strip() if source_en else ""
         cursor = self._translation_view.textCursor()
@@ -758,15 +760,17 @@ class OverlayWindow(QWidget):
         self._trim_translation_history()
         self._translation_view.setTextCursor(cursor)
         self._translation_view.ensureCursorVisible()
+        return cursor.block()
 
-    def append_translation_chunk(self, chunk: str) -> None:
+    def append_translation_chunk(self, chunk: str, line: QTextBlock) -> None:
         cleaned = chunk.replace("\r", "").replace("\n", " ")
-        if not cleaned:
+        # shortcut: Qt may reuse a trimmed block, so text for it could land on a newer line; that takes 200
+        # new lines while one translation is running, so revisit if _max_translation_lines gets small
+        if not cleaned or not line.isValid():
             return
-        cursor = self._translation_view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor = QTextCursor(line)
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
         cursor.insertText(cleaned, self._vi_char_fmt)
-        self._translation_view.setTextCursor(cursor)
         self._translation_view.ensureCursorVisible()
 
     def append_translation(
@@ -778,8 +782,8 @@ class OverlayWindow(QWidget):
         cleaned = vi_text.strip()
         if not cleaned:
             return
-        self.begin_translation_line(speaker=speaker, source_en=source_en)
-        self.append_translation_chunk(cleaned)
+        line = self.begin_translation_line(speaker=speaker, source_en=source_en)
+        self.append_translation_chunk(cleaned, line)
 
     def _trim_translation_history(self) -> None:
         doc = self._translation_view.document()

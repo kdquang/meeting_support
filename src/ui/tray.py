@@ -90,8 +90,8 @@ class CopilotSystemTray(QObject):
         stt_group = QActionGroup(stt_menu)
         stt_group.setExclusive(True)
         for key, label in (
-            ("assemblyai", "AssemblyAI (Universal-Streaming v3)"),
-            ("speechmatics", "Speechmatics (Realtime Enhanced)"),
+            ("assemblyai", "AssemblyAI (Universal 3.7)"),
+            ("speechmatics", "Speechmatics (Linden-1)"),
             ("deepgram", "Deepgram (Nova-3)"),
         ):
             act = stt_menu.addAction(label)

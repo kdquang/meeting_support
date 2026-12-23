@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from difflib import SequenceMatcher
 import json
 import logging
 import time
@@ -77,13 +78,19 @@ _DANGLING_TAIL_WORDS = frozenset(
 )
 
 
+# A live period before one of these is often taken back ("...add monitoring. So we know" -> "monitoring so")
+_CONTINUATION_WORDS = frozenset({"and", "but", "or", "so", "because", "when", "which", "otherwise"})
+EARLY_CUT_WORDS_AFTER = 3  # On real meetings 2 cut wrongly 3 times in 26, 3 only once in 20
+_EDGE_PUNCT = ".,!?;:\"'()[]{}…—– "
+
+
 def is_dangling_end_word(word: str) -> bool:
     """Return True if a word should not terminate a split phrase (e.g. 'to', 'the', 'uh', 'which')."""
     raw = word.strip()
     if not raw:
         return True
     # Punctuation-terminated words (. ? ! , ; :) are explicit phrase boundaries unless pure filler
-    norm = raw.lower().strip(".,!?;:\"'()[]{}…—– ")
+    norm = raw.lower().strip(_EDGE_PUNCT)
     if not norm:
         return True
     if raw[-1] in ".?!":
@@ -196,6 +203,52 @@ def split_into_sentences(text: str, min_words_standalone: int = 4) -> list[str]:
         else:
             merged.append(carry_short)
     return merged
+
+
+def _plain(words: list[str]) -> list[str]:
+    return [w.strip(_EDGE_PUNCT).lower() for w in words]
+
+
+def _same_words(a: list[str], b: list[str]) -> bool:
+    return _plain(a) == _plain(b)
+
+
+def find_stable_cut(words: list[str], previous: list[str], start: int) -> int:
+    """End index of the last sentence in a live transcript that can be shown before the server confirms it.
+
+    Models without `word_is_final` only confirm text seconds later (or at the end of a long turn), but a
+    sentence rarely changes once a few words follow it and two updates in a row agree on it (the period
+    itself may arrive with the second one). Returns `start` when there is none.
+    """
+    for end in range(len(words) - EARLY_CUT_WORDS_AFTER, start + 1, -1):
+        if (
+            _SENTENCE_END_RE.search(words[end - 1])
+            and not is_dangling_end_word(words[end - 1].rstrip("."))
+            and words[end].strip(_EDGE_PUNCT).lower() not in _CONTINUATION_WORDS
+            and _same_words(words[start:end], previous[start:end])
+        ):
+            return end
+    return start
+
+
+def realign_consumed(words: list[str], shown_tail: list[str], consumed: int) -> int:
+    """Where the text already shown ends now: the model may add or drop earlier words in a later update."""
+    n = len(shown_tail)
+    for end in sorted(range(n, len(words) + 1), key=lambda end: abs(end - consumed)):
+        if _same_words(words[end - n : end], shown_tail):
+            return end
+    return min(consumed, len(words))
+
+
+def find_returned_sentence(words: list[str], shown: list[str]) -> str:
+    """A sentence inside `words` that was never shown: live text can lose one for a second, then get it back."""
+    if not _same_words(words[-3:], shown[-3:]):
+        return ""  # realign_consumed found no match, so the two can't be compared
+    for _, i, j, start, end in SequenceMatcher(None, _plain(shown), _plain(words), autojunk=False).get_opcodes():
+        # Fewer extra words are only a rewording ("that's" -> "that is")
+        if (end - start) - (j - i) >= PROGRESSIVE_MIN_WORDS_PUNCT and _SENTENCE_END_RE.search(words[end - 1]):
+            return " ".join(words[start:end])
+    return ""
 
 
 def extract_progressive_chunks(
@@ -575,6 +628,8 @@ class AssemblyAISTTClient:
         consumed_by_turn: dict[int, int] = {}
         fallback_tasks: dict[int, asyncio.Task[None]] = {}
         carry_tail: list[str] = []
+        previous_texts: list[str] = []
+        shown: list[str] = []  # Words already shown from the current turn
         stale_tail_task: asyncio.Task[None] | None = None
 
         def _cancel_stale_tail() -> None:
@@ -712,14 +767,27 @@ class AssemblyAISTTClient:
                             continue
 
                         consumed = consumed_by_turn.get(turn_order, 0) if turn_order is not None else 0
+                        texts = [(w.get("text") or "").strip() for w in words]
+                        if consumed > 0:
+                            consumed = realign_consumed(texts, shown[-3:], consumed)
+                            if returned := find_returned_sentence(texts[:consumed], shown):
+                                shown = texts[:consumed]
+                                await _invoke_callback(self._on_utterance, returned, self._speaker)
 
                         if not end_of_turn:
+                            if carry_tail:
+                                _arm_stale_tail()  # The speaker went on: keep waiting for the rest
                             # Progressive streaming inside long continuous turns (Deepgram-parity!)
                             if turn_order is not None and words:
-                                prog_chunks, new_consumed = extract_progressive_chunks(words, consumed)
+                                if any(w.get("word_is_final") for w in words):
+                                    prog_chunks, new_consumed = extract_progressive_chunks(words, consumed)
+                                else:
+                                    new_consumed = find_stable_cut(texts, previous_texts, consumed)
+                                    prog_chunks = [" ".join(texts[consumed:new_consumed])]
+                                previous_texts = texts
                                 if new_consumed > consumed:
-                                    consumed_by_turn[turn_order] = new_consumed
-                                    consumed = new_consumed
+                                    shown = (shown if consumed else []) + texts[consumed:new_consumed]
+                                    consumed_by_turn[turn_order] = consumed = new_consumed
                                     for p_chunk in prog_chunks:
                                         await _emit_progressive_chunk(p_chunk)
 

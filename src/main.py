@@ -55,6 +55,8 @@ class TeamsCopilotApp:
             budget=settings.budget,
         )
         self._llm = DualLLMEngine(settings, self._transcript_buffer, usage_tracker=self._usage)
+        if self._llm.provider_name != "gemini":
+            self._usage.llm_label = self._llm.provider_name.upper()
 
         self._capturers: dict[SpeakerLabel, BaseAudioCapturer] = {}
         self._audio_queues: dict[SpeakerLabel, asyncio.Queue[AudioChunk]] = {}
@@ -63,10 +65,10 @@ class TeamsCopilotApp:
         self._paused = False
         self._mic_enabled = False
         self._mic_lock = asyncio.Lock()
+        self._accepted_caps: set[str] = set()  # Caps the user chose to continue past
         self._pause_lock = asyncio.Lock()
         self._stt_switch_lock = asyncio.Lock()
         self._selected_stt_provider: STTProviderName | None = None
-        self._budget_override_active = False
         self._translation_budget_blocked = False
         self._last_suggest_ts = 0.0
         self._active_suggest_task: asyncio.Task | None = None
@@ -192,7 +194,7 @@ class TeamsCopilotApp:
         if self._settings.audio.capture_mic:
             await self.toggle_mic()
 
-        # Warm up Gemini HTTP/2 + TLS in background
+        # Warm up the LLM connection in background
         self._spawn(self._llm.warmup())
 
         # Start periodic cost persistence & budget guardrails watchdog (B2/B3)
@@ -226,12 +228,7 @@ class TeamsCopilotApp:
             self._overlay.set_status(status, color="#EF4444")
             return
         st = self._usage.get_budget_status()
-        if (
-            st.deepgram_soft_hit
-            or st.assemblyai_soft_hit
-            or st.speechmatics_soft_hit
-            or st.gemini_soft_hit
-        ):
+        if st.stt_soft_hit or st.gemini_soft_hit:
             self._overlay.set_status(status, color="#F59E0B")
         else:
             color = "#10B981" if "Đang nghe" in status else "#F59E0B"
@@ -302,25 +299,28 @@ class TeamsCopilotApp:
             # Own speech is recorded for 2-way suggestion context & Save; no need to translate
             return
 
+        self._overlay.set_interim_text(text)
         if self._translation_budget_blocked:
-            self._overlay.set_interim_text(text)
             return
 
-        self._overlay.set_interim_text(text)
+        line = None
 
-        def _on_vi_start() -> None:
+        def _on_start() -> None:
+            nonlocal line
             self._overlay.clear_interim_text()
-            self._overlay.begin_translation_line(speaker=speaker, source_en=text)
+            line = self._overlay.begin_translation_line(speaker=speaker, source_en=text)
 
         try:
             await self._llm.translate_utterance(
                 text,
-                on_start=_on_vi_start,
-                on_chunk=self._overlay.append_translation_chunk,
+                on_start=_on_start,
+                on_chunk=lambda chunk: self._overlay.append_translation_chunk(chunk, line),
             )
             self._refresh_budget_ui()
         except Exception as exc:
             logger.warning("Translation failed: %s", exc)
+            reason = str(exc)[:200] or "quá lâu không trả lời"
+            self._overlay.append_translation_chunk(f"(không dịch được: {reason})", line)
 
     def try_trigger_suggestion(
         self,
@@ -487,8 +487,8 @@ class TeamsCopilotApp:
         else:
             self._paused = not self._paused
             if not self._paused:
-                # User explicitly clicked Resume -> allow continuing past soft/hard limit
-                self._budget_override_active = True
+                # Resume skips only the caps already reached; later ones must still pause the app
+                self._accepted_caps = set(self._reached_caps())
 
         for speaker, capturer in self._capturers.items():
             if self._paused:
@@ -532,6 +532,19 @@ class TeamsCopilotApp:
             logger.error("Failed saving transcript snapshot: %s", exc)
             self._overlay.set_status("Lỗi lưu hội thoại", color="#EF4444")
 
+    def _reached_caps(self) -> dict[str, str]:
+        """Caps reached now -> pause message: the active STT provider's daily cap, the session length."""
+        st = self._usage.get_budget_status()
+        them_stt = self._stt_clients.get("THEM")
+        provider = them_stt.active_provider if them_stt is not None else "deepgram"
+        caps: dict[str, str] = {}
+        if getattr(st, f"{provider}_hard_hit"):
+            usd = getattr(st, f"{provider}_today_usd")
+            caps[provider] = f"Tạm dừng: chạm trần {STT_PROVIDER_LABELS[provider]} (${usd:.2f})"
+        if st.session_limit_hit:
+            caps["session"] = f"Tạm dừng: quá {int(self._settings.budget.max_session_minutes)}p"
+        return caps
+
     def _refresh_budget_ui(self) -> None:
         st = self._usage.get_budget_status()
         them_stt = self._stt_clients.get("THEM")
@@ -546,43 +559,22 @@ class TeamsCopilotApp:
                 warn_level="hard",
                 tooltip=cost_tip,
             )
-        elif (
-            st.deepgram_hard_hit
-            or st.assemblyai_hard_hit
-            or st.speechmatics_hard_hit
-            or st.session_limit_hit
-        ):
+        elif st.stt_hard_hit or st.session_limit_hit:
             self._overlay.set_cost_text(cost_text, warn_level="hard", tooltip=cost_tip)
-        elif (
-            st.deepgram_soft_hit
-            or st.assemblyai_soft_hit
-            or st.speechmatics_soft_hit
-            or st.gemini_soft_hit
-        ):
+        elif st.stt_soft_hit or st.gemini_soft_hit:
             self._overlay.set_cost_text(cost_text, warn_level="soft", tooltip=cost_tip)
             if not self._paused:
                 self._overlay.set_status(f"Cảnh báo ngân sách (${st.today_total_usd:.2f})", color="#F59E0B")
         else:
             self._overlay.set_cost_text(cost_text, warn_level="normal", tooltip=cost_tip)
 
-        # B3: Auto-pause on active STT provider daily hard cap or max_session_minutes unless manually resumed
-        if not self._paused and not self._budget_override_active:
-            if st.deepgram_hard_hit and active_provider == "deepgram":
-                reason = f"Tạm dừng: chạm trần Deepgram (${st.deepgram_today_usd:.2f})"
-                logger.warning(reason)
-                self.toggle_pause(auto_reason=reason)
-            elif st.assemblyai_hard_hit and active_provider == "assemblyai":
-                reason = f"Tạm dừng: chạm trần AssemblyAI (${st.assemblyai_today_usd:.2f})"
-                logger.warning(reason)
-                self.toggle_pause(auto_reason=reason)
-            elif st.speechmatics_hard_hit and active_provider == "speechmatics":
-                reason = f"Tạm dừng: chạm trần Speechmatics (${st.speechmatics_today_usd:.2f})"
-                logger.warning(reason)
-                self.toggle_pause(auto_reason=reason)
-            elif st.session_limit_hit:
-                reason = f"Tạm dừng: quá {int(self._settings.budget.max_session_minutes)}p"
-                logger.warning(reason)
-                self.toggle_pause(auto_reason=reason)
+        # B3: Auto-pause at a cap, unless the user already chose to continue past it
+        if not self._paused:
+            for cap, reason in self._reached_caps().items():
+                if cap not in self._accepted_caps:
+                    logger.warning(reason)
+                    self.toggle_pause(auto_reason=reason)
+                    break
 
     async def _budget_watchdog_loop(self) -> None:
         try:

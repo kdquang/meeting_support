@@ -32,7 +32,7 @@ from src.audio.factory import create_audio_capturer
 from src.config import load_settings
 from src.core.context_loader import load_context_documents, load_glossary
 from src.core.llm_engine import DualLLMEngine
-from src.core.stt_deepgram import DeepgramSTTClient
+from src.core.stt_factory import FailoverSTTClient, resolve_stt_providers
 from src.core.transcript_buffer import TranscriptBuffer
 from src.core.transcript_recorder import TranscriptRecorder
 
@@ -175,8 +175,8 @@ async def run_live_cli() -> int:
     ctx = engine.context_loader.context
     print("=" * 70)
     print(f"{C_CYAN}TEAMS COPILOT — Milestone 2 CLI Mode{C_RESET}")
-    print(f"  STT Model:   Deepgram {settings.stt.model} ({settings.stt.language})")
-    print(f"  LLM Model:   {settings.llm.translator_model}")
+    print(f"  STT:         {resolve_stt_providers(settings)[0]} ({settings.stt.language})")
+    print(f"  LLM:         {engine.provider_name}")
     print(
         f"  Context:     {ctx.doc_count} file(s) ({ctx.char_count:,} chars) | "
         f"Glossary: {len(ctx.glossary_terms)} term(s) | "
@@ -215,14 +215,15 @@ async def run_live_cli() -> int:
         try:
             vi = await engine.translate_utterance(text)
             if vi:
-                print(f"{C_CYAN}[DỊCH]{C_RESET} {vi}\n", flush=True)
+                # Translations can finish out of order, so repeat which sentence this one belongs to
+                print(f"{C_CYAN}[DỊCH]{C_RESET} {vi}  {C_DIM}<- {text}{C_RESET}\n", flush=True)
         except Exception as exc:
             print(f"{C_YELLOW}[WARN] Translation error: {exc}{C_RESET}", flush=True)
 
     def handle_status(status: str) -> None:
         print(f"{C_MAGENTA}[STATUS] {status}{C_RESET}", flush=True)
 
-    stt_client = DeepgramSTTClient(
+    stt_client = FailoverSTTClient(
         settings=settings,
         glossary_terms=ctx.glossary_terms,
         speaker="THEM",

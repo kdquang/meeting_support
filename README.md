@@ -2,18 +2,24 @@
 
 Trợ lý họp kỹ thuật thời gian thực siêu nhẹ cho **Microsoft Teams (Web & Desktop), Google Meet, Zoom, Slack Huddle...** — chạy mượt trên **Ubuntu, macOS và Windows 10/11 không cần GPU**.
 
-- **STT:** Deepgram Nova-3 Streaming (WebSocket) + **tự động dự phòng bằng AssemblyAI Universal-Streaming v3** nếu Deepgram thiếu key hoặc lỗi `401/402/403`
-- **Dịch phụ đề & Gợi ý trả lời từ tài liệu dự án:** `gemini-3.5-flash-lite` (Hybrid Mode: ưu tiên `today_update.md`, chống bịa số liệu nội bộ, hỗ trợ kiến thức kỹ thuật chung)
+- **STT:** Speechmatics `linden-1` (mặc định), Deepgram Nova-3 hoặc AssemblyAI; có thể đặt nguồn dự phòng để tự chuyển khi nguồn chính thiếu key hoặc lỗi `401/402/403` (mặc định: AssemblyAI)
+- **Dịch phụ đề & Gợi ý trả lời từ tài liệu dự án:** OpenAI, HHTECH hoặc Gemini, tùy key đã điền (Hybrid Mode: ưu tiên `today_update.md`, chống bịa số liệu nội bộ, hỗ trợ kiến thức kỹ thuật chung)
 - **Overlay UI:** PySide6 + `qasync` (Always-on-top, 2 khung kéo giãn, nút **Save** snapshot hội thoại tiếng Anh + tự động lưu khi thoát, tự ẩn khi share màn hình trên macOS & Windows 10/11)
 
 ---
 
 ## 1. Chuẩn bị API Key (Miễn phí để bắt đầu)
 
-1. **`DEEPGRAM_API_KEY` (hoặc dùng `ASSEMBLYAI_API_KEY` làm nguồn dự phòng / thay thế):**
+1. **Key STT (cần ít nhất một):** chọn nguồn chính và dự phòng ở `stt.provider` / `stt.fallback_provider` trong `config.yaml`.
+   - Speechmatics (mặc định): tạo key tại [portal.speechmatics.com](https://portal.speechmatics.com) (\$0.20/giờ) → `SPEECHMATICS_API_KEY`.
    - Deepgram: Đăng ký tại [console.deepgram.com](https://console.deepgram.com) → tạo API Key.
-   - AssemblyAI (dự phòng tự động hoặc chạy chính): Đăng ký tại [assemblyai.com/dashboard](https://www.assemblyai.com/dashboard) (có sẵn \$50 free credit, ~\$0.15/giờ streaming) → copy API Key dán vào `ASSEMBLYAI_API_KEY` trong `.env`.
-2. **`GEMINI_API_KEY`:** Tạo tại [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+   - AssemblyAI (tùy chọn): Đăng ký tại [assemblyai.com/dashboard](https://www.assemblyai.com/dashboard) (có sẵn \$50 free credit, ~\$0.45/giờ streaming) → copy API Key dán vào `ASSEMBLYAI_API_KEY` trong `.env`.
+2. **Key AI dịch & gợi ý (chỉ cần một):**
+   - `OPENAI_API_KEY`: OpenAI chính hãng, tạo tại [platform.openai.com/api-keys](https://platform.openai.com/api-keys).
+   - `HHTECH_API_KEY`: bên thứ ba, tạo tại [hhtechapi.net/portal](https://hhtechapi.net/portal/). Nội dung họp và tài liệu sẽ đi qua máy chủ của họ.
+   - `GEMINI_API_KEY`: tạo tại [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+
+   App tự dùng key nào đã điền, ưu tiên OpenAI → HHTECH → Gemini. Muốn cố định một nơi, đổi model hoặc thêm nhà cung cấp khác theo chuẩn OpenAI: sửa `llm.provider` và `llm.providers` trong `config.yaml`.
 
 ---
 
@@ -34,7 +40,7 @@ cp .env.example .env
 cp context/today_update.example.md context/today_update.md
 ```
 
-Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`.
+Mở `.env` và điền key STT + key AI (xem mục 1).
 
 ### Cài phím tắt toàn cục tự động (GNOME — 1 lệnh duy nhất)
 ```bash
@@ -72,7 +78,7 @@ cp .env.example .env
 cp context/today_update.example.md context/today_update.md
 ```
 
-Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`.
+Mở `.env` và điền key STT + key AI (xem mục 1).
 
 ### Cấu hình âm thanh macOS (làm 1 lần)
 1. Mở **Audio MIDI Setup** → bấm **`+`** (góc dưới trái) → chọn **Create Multi-Output Device**.
@@ -112,7 +118,7 @@ copy .env.example .env
 copy context\today_update.example.md context\today_update.md
 ```
 
-Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`, sau đó chạy app:
+Mở `.env` và điền key STT + key AI (xem mục 1), sau đó chạy app:
 
 ```powershell
 .venv\Scripts\python -m src.main
@@ -136,6 +142,8 @@ Mở `.env` và điền `DEEPGRAM_API_KEY` + `GEMINI_API_KEY`, sau đó chạy a
    - Ghi thuật ngữ chuyên ngành/tên riêng vào `context/glossary.txt` (mỗi dòng 1 từ/cụm).
 2. **Trong buổi họp:**
    - Phụ đề tiếng Việt chạy tự động ở khung trên (các câu xã giao ngắn như `OK`, `Got it`, `Thanks` dịch cục bộ 0ms không tốn API).
+   - Câu tiếng Anh hiện ngay khi người ta nói xong, bản dịch điền vào bên dưới khi có; câu dịch chậm không giữ các câu sau lại.
+   - Nút **`STT: ... ▾`** đổi nguồn nhận diện giọng nói ngay trong cuộc họp. **Pause** đóng phiên STT nên không bị tính tiền lúc nghỉ.
    - Bấm **`Ctrl + Alt + Space`** (hoặc nút **`Gợi ý`**) để nhận 2 câu trả lời tiếng Anh ở khung dưới.
    - Nút **`Mic: OFF / ON`** trên Header: mặc định tắt (`OFF`); bấm **`Mic: ON`** khi bạn **đang đeo tai nghe** để thu thêm lời chính bạn nói (`[ME]`) giúp AI hiểu đủ ngữ cảnh 2 chiều (lưu ý: nếu dùng loa ngoài thì để `OFF` tránh vọng tiếng).
    - Nút **`Think: Low / Fast`** trên Header: chuyển nhanh mức suy luận của luồng Gợi ý (`Low` bám tài liệu chắc hơn ↔ `Fast` siêu nhanh).

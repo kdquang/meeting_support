@@ -1,4 +1,4 @@
-"""STT provider factory & automatic AssemblyAI <-> Speechmatics <-> Deepgram failover client."""
+"""STT provider factory & automatic failover between Deepgram, AssemblyAI and Speechmatics."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 from typing import Literal
 
 from src.audio.base import AudioChunk, SpeakerLabel
-from src.config import Settings
+from src.config import Settings, is_api_key_configured
 from src.core.stt_assemblyai import AssemblyAISTTClient
 from src.core.stt_deepgram import (
     DeepgramSTTClient,
@@ -21,79 +21,41 @@ from src.core.stt_speechmatics import SpeechmaticsSTTClient
 logger = logging.getLogger(__name__)
 
 STTProviderName = Literal["deepgram", "assemblyai", "speechmatics"]
-ALL_STT_PROVIDERS: tuple[STTProviderName, ...] = ("assemblyai", "speechmatics", "deepgram")
+STTClient = DeepgramSTTClient | AssemblyAISTTClient | SpeechmaticsSTTClient
+# Also the order in which "auto" looks for a key
+STT_CLIENTS: dict[STTProviderName, type[STTClient]] = {
+    "speechmatics": SpeechmaticsSTTClient,
+    "assemblyai": AssemblyAISTTClient,
+    "deepgram": DeepgramSTTClient,
+}
+ALL_STT_PROVIDERS: tuple[STTProviderName, ...] = tuple(STT_CLIENTS)
 STT_PROVIDER_LABELS: dict[STTProviderName, str] = {
-    "assemblyai": "AssemblyAI",
     "speechmatics": "Speechmatics",
+    "assemblyai": "AssemblyAI",
     "deepgram": "Deepgram",
 }
-
 ProviderAudioBytesCallback = Callable[[int, SpeakerLabel, STTProviderName], None]
-ProviderChangedCallback = Callable[[STTProviderName], Awaitable[None] | None]
-
-
-def is_api_key_configured(key: str) -> bool:
-    cleaned = (key or "").strip()
-    return bool(cleaned) and not cleaned.lower().startswith("your_")
+ProviderChangedCallback = Callable[[STTProviderName], None]
 
 
 def has_provider_key(settings: Settings, provider: STTProviderName) -> bool:
-    if provider == "assemblyai":
-        return is_api_key_configured(settings.assemblyai_api_key)
-    if provider == "speechmatics":
-        return is_api_key_configured(settings.speechmatics_api_key)
-    return is_api_key_configured(settings.deepgram_api_key)
+    return is_api_key_configured(getattr(settings, f"{provider}_api_key"))
 
 
 def get_provider_key_env_name(provider: STTProviderName) -> str:
-    if provider == "assemblyai":
-        return "ASSEMBLYAI_API_KEY"
-    if provider == "speechmatics":
-        return "SPEECHMATICS_API_KEY"
-    return "DEEPGRAM_API_KEY"
+    return f"{provider.upper()}_API_KEY"
 
 
 def resolve_stt_providers(
-    settings: Settings,
-    preferred_override: STTProviderName | None = None,
+    settings: Settings, preferred_override: STTProviderName | None = None
 ) -> list[STTProviderName]:
-    """Build ordered list of STT providers to attempt based on override, config.yaml, and .env keys."""
-    configured = [p for p in ALL_STT_PROVIDERS if has_provider_key(settings, p)]
-    fb = settings.stt.fallback_provider
-
-    if preferred_override is not None:
-        chain: list[STTProviderName] = [preferred_override]
-        if fb != "none":
-            if fb in configured and fb != preferred_override:
-                chain.append(fb)
-            for p in configured:
-                if p not in chain:
-                    chain.append(p)
-        return chain
-
-    pref = settings.stt.provider
-    chain = []
-
+    """Build ordered list of STT providers to attempt based on the UI choice, config.yaml and .env keys."""
+    ready = [name for name in ALL_STT_PROVIDERS if has_provider_key(settings, name)]
+    pref = preferred_override or settings.stt.provider
     if pref == "auto":
-        chain.extend(configured)
-        if not chain:
-            chain.append("assemblyai")
-    else:
-        # Try configured preferred first; if missing key, fall back to configured fallback/others
-        if has_provider_key(settings, pref):
-            chain.append(pref)
-        if fb != "none" and fb != pref and has_provider_key(settings, fb):
-            chain.append(fb)
-        if fb != "none":
-            for p in configured:
-                if p not in chain:
-                    chain.append(p)
-        if not chain:
-            chain.append(pref)
-
-    # Deduplicate while preserving order
-    seen: set[str] = set()
-    return [p for p in chain if not (p in seen or seen.add(p))]  # type: ignore[func-returns-value]
+        return ready or [ALL_STT_PROVIDERS[0]]
+    chain = [p for p in dict.fromkeys((pref, settings.stt.fallback_provider)) if p in ready]
+    return chain or [pref]  # No usable key: start anyway so the UI shows which key is missing
 
 
 class FailoverSTTClient:
@@ -120,11 +82,9 @@ class FailoverSTTClient:
         self._on_audio_bytes = on_audio_bytes
         self._on_provider_changed = on_provider_changed
 
-        self._providers: list[STTProviderName] = resolve_stt_providers(
-            settings, preferred_override=provider_override
-        )
+        self._providers: list[STTProviderName] = resolve_stt_providers(settings, provider_override)
         self._provider_index: int = 0
-        self._active_client: DeepgramSTTClient | AssemblyAISTTClient | SpeechmaticsSTTClient | None = None
+        self._active_client: STTClient | None = None
         self._audio_queue: asyncio.Queue[AudioChunk] | None = None
         self._running = False
         self._switch_task: asyncio.Task[None] | None = None
@@ -146,9 +106,7 @@ class FailoverSTTClient:
         if self._active_client is not None:
             self._active_client.clear_pending_text()
 
-    def _build_client(
-        self, provider: STTProviderName
-    ) -> DeepgramSTTClient | AssemblyAISTTClient | SpeechmaticsSTTClient:
+    def _build_client(self, provider: STTProviderName) -> STTClient:
         def _audio_cb(num_bytes: int, spk: SpeakerLabel) -> None:
             if self._on_audio_bytes is not None:
                 self._on_audio_bytes(num_bytes, spk, provider)
@@ -156,14 +114,7 @@ class FailoverSTTClient:
         async def _auth_err_cb(status_code: int) -> None:
             await self._handle_provider_auth_error(provider, status_code)
 
-        if provider == "assemblyai":
-            cls = AssemblyAISTTClient
-        elif provider == "speechmatics":
-            cls = SpeechmaticsSTTClient
-        else:
-            cls = DeepgramSTTClient
-
-        return cls(
+        return STT_CLIENTS[provider](
             settings=self._settings,
             glossary_terms=self._glossary_terms,
             speaker=self._speaker,
@@ -181,13 +132,6 @@ class FailoverSTTClient:
         if asyncio.iscoroutine(res):
             await res
 
-    async def _emit_provider_changed(self, provider: STTProviderName) -> None:
-        if self._on_provider_changed is None:
-            return
-        res = self._on_provider_changed(provider)
-        if asyncio.iscoroutine(res):
-            await res
-
     async def _handle_provider_auth_error(
         self,
         failed_provider: STTProviderName,
@@ -198,7 +142,8 @@ class FailoverSTTClient:
 
         label = STT_PROVIDER_LABELS[failed_provider]
         if self._provider_index + 1 >= len(self._providers):
-            await self._emit_status(f"Lỗi {label} Key ({status_code})")
+            problem = "hết hạn mức" if status_code == 402 else "Key"
+            await self._emit_status(f"Lỗi {label} {problem} ({status_code})")
             return
 
         next_provider = self._providers[self._provider_index + 1]
@@ -215,79 +160,51 @@ class FailoverSTTClient:
         # Spawn switch outside the failing supervisor task so stop() doesn't self-cancel
         if self._switch_task is None or self._switch_task.done():
             self._switch_task = asyncio.create_task(
-                self._switch_to_next_provider(),
+                self._switch_to_next_provider(failed_provider),
                 name=f"stt-failover-{self._speaker}",
             )
 
-    async def _switch_to_next_provider(self) -> None:
+    async def _switch_to_next_provider(self, failed_provider: STTProviderName) -> None:
         async with self._switch_lock:
-            if not self._running or self._audio_queue is None:
-                return
-            old_client = self._active_client
+            if self.active_provider != failed_provider:
+                return  # The user picked another provider in the meantime
+            logger.info("Starting fallback STT provider [%s]", self._speaker)
             self._provider_index += 1
-            if self._provider_index >= len(self._providers):
-                return
-
-            if old_client is not None:
-                try:
-                    await old_client.stop()
-                except Exception as exc:
-                    logger.debug("Ignoring old STT stop error during failover: %s", exc)
-
-            if not self._running:
-                return
-
-            next_provider = self._providers[self._provider_index]
-            logger.info("Starting fallback STT provider [%s]: %s", self._speaker, next_provider)
-            self._active_client = self._build_client(next_provider)
-            await self._emit_provider_changed(next_provider)
-            await self._active_client.start(self._audio_queue)
+            await self._restart_client()
 
     async def switch_provider(self, provider: STTProviderName) -> None:
-        """Manually switch STT provider live (called from UI selector)."""
+        """Manually switch STT provider live (called from the UI selector)."""
         async with self._switch_lock:
-            if not has_provider_key(self._settings, provider):
-                env_name = get_provider_key_env_name(provider)
-                raise RuntimeError(f"Thiếu {env_name} trong file .env")
-
-            old_client = self._active_client
             self._providers = resolve_stt_providers(self._settings, preferred_override=provider)
             self._provider_index = 0
+            await self._restart_client()
 
-            if old_client is not None:
-                try:
-                    await old_client.stop()
-                except Exception as exc:
-                    logger.debug("Ignoring old STT stop error during manual switch: %s", exc)
-
-            if not self._running or self._audio_queue is None:
-                await self._emit_provider_changed(provider)
-                return
-
-            label = STT_PROVIDER_LABELS[provider]
-            logger.info("Manually switching STT [%s] -> %s", self._speaker, label)
-            await self._emit_status(f"Đang chuyển sang {label}...")
-            self._active_client = self._build_client(provider)
-            await self._emit_provider_changed(provider)
-            await self._active_client.start(self._audio_queue)
+    async def _restart_client(self) -> None:
+        """Replace the running client by one for the active provider. While paused, only show the choice."""
+        old_client, self._active_client = self._active_client, None
+        if old_client is not None:
+            try:
+                await old_client.stop()
+            except Exception as exc:
+                logger.debug("Ignoring old STT stop error during a switch: %s", exc)
+        provider = self.active_provider
+        if self._on_provider_changed is not None:
+            self._on_provider_changed(provider)
+        if not self._running or self._audio_queue is None:
+            return
+        logger.info(
+            "Initializing STT [%s]: %s (chain=%s)", self._speaker, provider, " -> ".join(self._providers)
+        )
+        self._active_client = self._build_client(provider)
+        await self._active_client.start(self._audio_queue)
 
     async def start(self, audio_queue: asyncio.Queue[AudioChunk]) -> None:
+        """Start, or resume with the provider that was active before the last stop."""
         if self._running:
             return
         self._running = True
         self._audio_queue = audio_queue
-        if self._provider_index >= len(self._providers):
-            self._provider_index = 0
-        provider = self._providers[self._provider_index]
-        logger.info(
-            "Initializing STT [%s]: primary=%s (chain=%s)",
-            self._speaker,
-            provider,
-            " -> ".join(self._providers),
-        )
-        self._active_client = self._build_client(provider)
-        await self._emit_provider_changed(provider)
-        await self._active_client.start(audio_queue)
+        await self._restart_client()
 
     async def stop(self) -> None:
         self._running = False

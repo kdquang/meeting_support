@@ -175,6 +175,7 @@ class ContextLoader:
     ) -> None:
         self._settings = settings
         self._client = client
+        self._cache_supported = getattr(client, "supports_context_cache", True)
         self._usage_tracker = usage_tracker
         self._context = LoadedContext()
         self._file_mtimes: dict[str, tuple[int, int]] = {}
@@ -202,6 +203,8 @@ class ContextLoader:
     async def cleanup_orphan_caches(self) -> int:
         """Delete leftover caches with our display_name from crashed/killed previous runs (A1)."""
         deleted = 0
+        if not self._cache_supported:
+            return deleted
         try:
             pager = await self._client.aio.caches.list()
             async for cache in pager:
@@ -262,7 +265,8 @@ class ContextLoader:
 
     def should_use_lazy_cache(self) -> bool:
         return (
-            bool(self._context.combined_text)
+            self._cache_supported
+            and bool(self._context.combined_text)
             and self._context.char_count >= self._settings.llm.cache_min_chars
             and not self._cache_unavailable
         )

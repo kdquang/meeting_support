@@ -17,13 +17,11 @@ audio:
   windows_device_keyword: ""      # Để trống = tự động thu loa/tai nghe mặc định qua Windows WASAPI Loopback
 
 stt:
-  provider: "assemblyai"          # "assemblyai" | "speechmatics" | "deepgram" | "auto" (chuyển nhanh được trên UI)
-  fallback_provider: "speechmatics" # Tự chuyển sang nguồn dự phòng nếu nguồn chính lỗi 401/402/403 hoặc thiếu key ("none" để tắt)
+  provider: "speechmatics"        # "speechmatics" | "assemblyai" | "deepgram" | "auto" (chuyển nhanh được trên UI)
+  fallback_provider: "assemblyai" # Tự chuyển sang nguồn này nếu nguồn chính lỗi 401/402/403 hoặc thiếu key ("none" để tắt)
   model: "nova-3"
   assemblyai_model: ""            # Để trống = mặc định Universal-Streaming v3 của AssemblyAI
-  speechmatics_endpoint: "wss://global.rt.speechmatics.com/v2/"
-  speechmatics_operating_point: "enhanced" # "enhanced" (chính xác cao với accent) | "standard"
-  speechmatics_max_delay: 1.6     # Độ trễ chốt câu (0.7–4.0s); 1.6s tránh dấu chấm giả khi ngập ngừng
+  speechmatics_endpoint: "wss://global.rt.speechmatics.com/v2/agent"
   language: "en"                  # Giữ "en" để tiết kiệm hơn "multi"
   use_keyterms: true              # D2: Bật/tắt keyterm từ context/glossary.txt
   endpointing_ms: 200             # Chốt nhịp nói nhanh hơn để tránh Deepgram gom 8-10s mới nhả is_final
@@ -31,7 +29,29 @@ stt:
   keepalive_sec: 5
 
 llm:
-  translator_model: "gemini-3.5-flash-lite"
+  # "auto" = dùng khối đầu tiên bên dưới đã có key trong .env, không có thì dùng Gemini.
+  # Muốn cố định một nơi: ghi "openai", "hhtech" hoặc "gemini".
+  provider: "auto"
+  # Thêm nhà cung cấp khác (chuẩn OpenAI): chép một khối, đổi tên, base_url, api_key_env và model.
+  # prices: USD / 1 triệu token, dùng để tính chi phí và trần budget.gemini_monthly_*.
+  providers:
+    openai:
+      base_url: "https://api.openai.com/v1"
+      api_key_env: "OPENAI_API_KEY"
+      translator_model: "gpt-6-luna"
+      advisor_model: "gpt-6-luna"
+      prices:
+        gpt-6-luna: {input_per_m: 0.10, output_per_m: 0.50, cached_per_m: 0.01}
+    hhtech:
+      base_url: "https://hhtechapi.net/v1"
+      api_key_env: "HHTECH_API_KEY"
+      translator_model: "gpt-6-sol"  # Cùng giá với luna; đo 22/12/2026: sol ~2s/câu, luna 5-46s
+      advisor_model: "gpt-6-sol"
+      timeout_sec: 12             # Quá lâu không có chữ nào thì bỏ câu đó để không chặn phụ đề sau
+      prices:                     # Quy đổi từ credit (1 credit = 1đ, 26.300đ = $1)
+        gpt-6-luna: {input_per_m: 0.061, output_per_m: 0.305, cached_per_m: 0.0061}
+        gpt-6-sol: {input_per_m: 0.061, output_per_m: 0.305, cached_per_m: 0.0061}
+  translator_model: "gemini-3.5-flash-lite"  # Hai dòng này chỉ áp dụng khi dùng Gemini
   advisor_model: "gemini-3.5-flash-lite"
   advisor_thinking_level: "low"   # A2: "low" hoặc "minimal" (chuyển nhanh bằng nút Think trên UI)
   transcript_window_sec: 90       # Recent meeting seconds sent on /suggest
@@ -50,15 +70,15 @@ budget:
   assemblyai_daily_hard_usd: 2.00
   speechmatics_daily_soft_usd: 1.50
   speechmatics_daily_hard_usd: 2.00
-  gemini_monthly_soft_usd: 2.50
+  gemini_monthly_soft_usd: 2.50   # Trần tháng cho AI dịch/gợi ý, áp dụng cho mọi nhà cung cấp
   gemini_monthly_hard_usd: 3.00
   max_session_minutes: 120
 
 pricing:                          # USD (bảo thủ, chỉnh khi nhà cung cấp đổi giá)
   deepgram_per_min: 0.0077
   deepgram_keyterm_per_min: 0.0013
-  assemblyai_per_min: 0.0025      # $0.15/giờ Universal-Streaming v3
-  speechmatics_per_min: 0.0067    # ~$0.40/giờ Realtime Enhanced
+  assemblyai_per_min: 0.0075      # $0.45/giờ (model mặc định của AssemblyAI)
+  speechmatics_per_min: 0.0034    # $0.20/giờ linden-1
   gemini_input_per_m: 0.30
   gemini_output_per_m: 2.50       # Đã gồm thinking tokens
   gemini_cache_read_per_m: 0.03

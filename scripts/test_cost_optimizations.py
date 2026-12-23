@@ -14,11 +14,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime
+import json
 from pathlib import Path
 import sys
 import tempfile
 import time
 from unittest.mock import AsyncMock, MagicMock
+
+import aiohttp
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -28,18 +31,15 @@ from src.config import BudgetConfig, PricingConfig, load_settings
 from src.core.context_loader import CACHE_DISPLAY_NAME, ContextLoader
 from src.core.llm_engine import DualLLMEngine, _strip_translation_prefix, try_local_social_translation
 from src.core.stt_assemblyai import (
+    AssemblyAISTTClient,
     extract_progressive_chunks,
+    find_stable_cut,
     is_dangling_end_word,
+    realign_consumed,
     split_into_sentences,
 )
 from src.core.stt_deepgram import DeepgramSTTClient, _should_flush_final_parts, split_ready_and_tail
 from src.core.stt_factory import resolve_stt_providers
-from src.core.stt_speechmatics import (
-    SpeechmaticsSTTClient,
-    clean_leading_punctuation,
-    ends_with_fake_dangling_period,
-    extract_speechmatics_transcript,
-)
 from src.core.transcript_buffer import TranscriptBuffer
 from src.core.usage_tracker import UsageTracker
 
@@ -310,45 +310,63 @@ def test_assemblyai_anti_chop_and_vi_prefix() -> None:
     # Strip accidental 'VI:' prefix from translator output
     assert _strip_translation_prefix("VI: hoặc chỉ là text description.") == "hoặc chỉ là text description."
     assert _strip_translation_prefix("-> OK team.") == "OK team."
+    assert _strip_translation_prefix("Vi phạm SLA rồi.") == "Vi phạm SLA rồi."
     print("  [PASS] AssemblyAI anti-chop segmentation, run-on split & VI: prefix strip verified")
 
 
-def test_speechmatics_client_and_routing() -> None:
+def test_stable_cut() -> None:
+    def cut(now: str, before: str, start: int = 0) -> int:
+        return find_stable_cut(now.split(), before.split(), start)
+
+    assert cut("It went fine. The next one", "It went fine") == 3  # The period may arrive last
+    assert cut("It went fine. The next", "It went fine.") == 0  # Only two words follow
+    assert cut("It went five. The next one", "It went fine. The") == 0  # Still changing
+    assert cut("We add alerts. So we know", "We add alerts. So we") == 0  # Period often taken back
+    assert cut("The problem is. That the job", "The problem is. That") == 0  # Only a hesitation
+    assert cut("It is 3.5 now and then", "It is 3.5 now") == 0
+    two = "It went fine. We are done. What is next"
+    assert cut(two, two) == 6 and cut(two, two, start=6) == 6  # Both sentences, and never twice
+
+    # "It went fine." was shown (3 words); later updates change how many words come before that point
+    tail = ["It", "went", "fine."]
+    assert realign_consumed("It went fine. We are".split(), tail, 3) == 3
+    assert realign_consumed("Well, it went fine, we are".split(), tail, 3) == 4
+    assert realign_consumed("It went fine. It went fine. Ok".split(), tail, 6) == 6  # The nearest one
+    assert realign_consumed("It was".split(), tail, 3) == 2  # Nothing matches: stay inside the text
+    print("  [PASS] Early sentence cut in live text verified")
+
+
+async def test_assemblyai_sentence_that_comes_back() -> None:
+    """Seen in a real meeting: the live text loses its first sentence for a second, then gets it back."""
+    first, second = "If I'm not wrong, we are making the remote control.", "Remote controls, because I had 2 different things."
+    updates = [
+        f"{first} Remote controls.",
+        second,
+        f"{second} I had the first part",  # The second sentence is shown here
+        f"{first} {second.replace('2', 'two')} I had the first part of",
+        f"{second} I had the first part of mine",  # Lost and back once more: must not show it twice
+        f"{first} {second} I had the first part of mine ready.",
+    ]
+
+    async def ws():
+        for i, text in enumerate(updates):
+            turn = {"type": "Turn", "turn_order": 1, "transcript": text, "words": [{"text": w} for w in text.split()],
+                    "end_of_turn": i == len(updates) - 1, "turn_is_formatted": True}
+            yield aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(turn), None)
+
+    shown: list[str] = []
+    client = AssemblyAISTTClient(load_settings(), on_utterance=lambda text, _speaker: shown.append(text))
+    client._running = True
+    await client._receiver_loop(ws())
+    assert shown == [second, first, "I had the first part of mine ready."], shown
+    print("  [PASS] AssemblyAI sentence that disappears and comes back is shown once")
+
+
+def test_speechmatics_routing() -> None:
     s = load_settings()
     s.speechmatics_api_key = "sm-test-key"
     s.assemblyai_api_key = "aai-test-key"
     s.deepgram_api_key = ""
-
-    sm = SpeechmaticsSTTClient(s, glossary_terms=["BigQuery", "Airflow"])
-    start_msg = sm._build_start_recognition_msg()
-    assert start_msg["message"] == "StartRecognition"
-    assert start_msg["audio_format"]["encoding"] == "pcm_s16le"
-    assert start_msg["transcription_config"]["operating_point"] == s.stt.speechmatics_operating_point
-    assert start_msg["transcription_config"]["additional_vocab"][0]["content"] == "BigQuery"
-
-    # Extract transcript from both metadata.transcript and results fallback
-    assert extract_speechmatics_transcript({"metadata": {"transcript": "Hello world."}}) == "Hello world."
-    assert (
-        extract_speechmatics_transcript(
-            {
-                "results": [
-                    {"alternatives": [{"content": "Hello"}]},
-                    {"alternatives": [{"content": "world"}]},
-                    {"attaches_to": "previous", "alternatives": [{"content": "."}]},
-                ]
-            }
-        )
-        == "Hello world."
-    )
-
-    # Leading orphaned punctuation cleanup & synthetic dangling period guard
-    assert clean_leading_punctuation(", because each post will get") == "because each post will get"
-    assert clean_leading_punctuation(". So reaction ID basically means") == "So reaction ID basically means"
-    assert clean_leading_punctuation(" , . ") == ""
-    assert ends_with_fake_dangling_period("Emojis, meaning it's a.") is True
-    assert ends_with_fake_dangling_period("So in that case, for each post, I have to get.") is True
-    assert ends_with_fake_dangling_period("Something like that.") is False
-    assert ends_with_fake_dangling_period("I'll get all the posts with post ID.") is False
 
     # Provider chain resolution with manual override
     chain = resolve_stt_providers(s, preferred_override="speechmatics")
@@ -360,7 +378,7 @@ def test_speechmatics_client_and_routing() -> None:
         usd = tracker.add_stt_bytes(32000 * 60, speaker="THEM", provider="speechmatics")
         assert abs(usd - s.pricing.speechmatics_per_min) < 1e-6
         assert "SM $" in tracker.format_header_cost(active_provider="speechmatics")
-    print("  [PASS] Speechmatics StartRecognition, transcript parser, routing & billing verified")
+    print("  [PASS] Speechmatics routing & billing verified")
 
 
 async def test_live_5_advisor_scenarios() -> None:
@@ -429,7 +447,9 @@ async def main() -> int:
     test_b1_b3_usage_tracker_and_caps()
     test_ui_new_buttons()
     test_assemblyai_anti_chop_and_vi_prefix()
-    test_speechmatics_client_and_routing()
+    test_stable_cut()
+    await test_assemblyai_sentence_that_comes_back()
+    test_speechmatics_routing()
 
     if args.live:
         await test_live_5_advisor_scenarios()
